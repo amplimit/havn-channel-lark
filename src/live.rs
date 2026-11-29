@@ -2,15 +2,21 @@
 //! havn-channel-discord shows them: the gateway's `Writing` frames of a
 //! reply go in one card, opened with its first text (the frames that only
 //! say it is being written open none: the Typing reaction shows meanwhile)
-//! and updated in place (Lark's `PATCH` of a message) as the text comes,
-//! with a **Stop** button under it; a reply longer than one card goes on in
-//! the next. The text the model writes before it uses a
-//! tool stays as a card of its own, the reply going on below it, and the
-//! finished reply takes the place of what was shown, without the button.
+//! and written out as the text comes, with a **Stop** button under it; a
+//! reply longer than one card goes on in the next. Each card is a card
+//! entity (`CardKit`) with its streaming mode on: its text is streamed, which
+//! Lark writes out from what it showed, and the
+//! card is made anew, its streaming ended, when its buttons change; Lark
+//! ends a card's streaming 10 minutes from its start, and the card is made
+//! anew each time after that. A reply's cards stop streaming when it
+//! ends. The text the model writes before it uses a tool stays as a card
+//! of its own, the reply going on below it, and the finished reply takes
+//! the place of what was shown, without the button.
 //!
-//! Lark takes 5 updates a second of one message: a reply is updated at most
-//! every [`LIVE_EVERY`]. An update Lark asks to slow down for waits for the
-//! next one, and one it refuses otherwise waits for the text to change; the
+//! A reply is updated at most every [`LIVE_EVERY`] (Lark takes 1000
+//! changes of cards a minute of an app). An update Lark asks to slow down
+//! for waits for the next one, and one it refuses otherwise waits for the
+//! text to change; the
 //! finished reply waits as Lark asks, in its chat's worker only, and what
 //! cannot be put in its cards goes in new ones.
 //!
@@ -30,9 +36,13 @@ use crate::card;
 use crate::lark::{LarkClient, Refused, SlowDown};
 use crate::types::{self, ChannelMessageContent, ChannelOutbound};
 
-/// How often a reply being written is updated, at most: Lark takes 5
-/// updates a second of one message.
+/// How often a reply being written is updated, at most: Lark takes 1000
+/// changes of cards a minute of an app, and writes out a streaming card's
+/// text in between.
 const LIVE_EVERY: Duration = Duration::from_secs(1);
+/// What Lark says when the app lacks a permission, here
+/// `cardkit:card:write`.
+const NO_PERMISSION: i64 = 99_991_672;
 /// Replies being written that are kept at most; past that, the oldest is
 /// finished as it is (one whose end never came).
 const LIVE_KEPT: usize = 256;
@@ -136,13 +146,38 @@ fn live_buttons(reply: &str, given: &[Vec<types::Button>]) -> Vec<Vec<types::But
         .collect()
 }
 
-/// One card of a reply being written: its message, its text, and whether
-/// it has the buttons.
+/// One card of a reply being written: its message, its card entity (none
+/// for a reply Lark took only as rich text or text), its text, whether it
+/// has the buttons, and whether it streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     id: String,
+    card: Option<String>,
     text: String,
     buttons: bool,
+    streams: bool,
+}
+
+/// What Lark says when a card's streaming ended (10 minutes from its start)
+/// or was turned off: it is made anew instead.
+const STREAMING_ENDED: [i64; 2] = [200_850, 300_309];
+
+/// Card `old` made card JSON `card`, its streaming ended first.
+async fn remake(
+    lark: &LarkClient,
+    old: &Shown,
+    card: &serde_json::Value,
+    patient: bool,
+) -> anyhow::Result<()> {
+    match &old.card {
+        Some(entity) => {
+            if old.streams {
+                lark.stop_streaming(entity, patient).await?;
+            }
+            lark.set_card(entity, card, patient).await
+        }
+        None => lark.update_card(&old.id, &card.to_string(), patient).await,
+    }
 }
 
 /// What changes a reply's cards from what is shown to its parts.
@@ -237,7 +272,7 @@ impl Written {
         for change in changes(&self.cards, parts, under) {
             let n = match change {
                 Change::Delete(n) => {
-                    retire(lark, &self.cards[n].id, ENDS_ABOVE).await;
+                    retire(lark, &self.cards[n], ENDS_ABOVE).await;
                     self.cards.truncate(n);
                     continue;
                 }
@@ -245,22 +280,12 @@ impl Written {
             };
             let with = under && n + 1 == parts.len();
             let rows: &[Vec<types::Button>] = if with { buttons } else { &[] };
-            let id = self.cards.get(n).map(|s| s.id.clone());
-            match self
-                .put(lark, id.as_deref(), n, &parts[n], rows, done)
-                .await
-            {
-                Ok(id) => {
-                    let shown = Shown {
-                        id,
-                        text: parts[n].clone(),
-                        buttons: with,
-                    };
-                    match self.cards.get_mut(n) {
-                        Some(old) => *old = shown,
-                        None => self.cards.push(shown),
-                    }
-                }
+            let old = self.cards.get(n).cloned();
+            match self.put(lark, old.as_ref(), n, &parts[n], rows, done).await {
+                Ok(shown) => match self.cards.get_mut(n) {
+                    Some(old) => *old = shown,
+                    None => self.cards.push(shown),
+                },
                 Err(e) => {
                     debug!(error = %format!("{e:#}"), "lark: a reply being written could not be put");
                     return Err((n, e.downcast_ref::<SlowDown>().is_some()));
@@ -311,30 +336,28 @@ impl Written {
                         }
                         other => other,
                     };
-                    sent.map(|s| s.message_id)
+                    sent.map(|s| Shown {
+                        id: s.message_id,
+                        card: None,
+                        text: part.clone(),
+                        buttons: with,
+                        streams: false,
+                    })
                 }
                 other => other,
             };
             match put {
-                Ok(id) => sent.push(Shown {
-                    id,
-                    text: part.clone(),
-                    buttons: with,
-                }),
+                Ok(shown) => sent.push(shown),
                 Err(e) => {
                     warn!(error = %format!("{e:#}"), "lark: a reply could not be sent");
                     // What was sent goes after what stays.
                     self.cards.extend(sent);
                     for k in 0..self.cards.len() {
                         if self.cards[k].buttons {
-                            let card =
-                                card::text_card(&self.cards[k].text, &[], &self.to).to_string();
-                            if lark
-                                .update_card(&self.cards[k].id, &card, true)
-                                .await
-                                .is_ok()
-                            {
+                            let card = card::text_card(&self.cards[k].text, &[], &self.to);
+                            if remake(lark, &self.cards[k], &card, true).await.is_ok() {
                                 self.cards[k].buttons = false;
+                                self.cards[k].streams = false;
                             }
                         }
                     }
@@ -344,7 +367,7 @@ impl Written {
         }
         let gone: Vec<Shown> = self.cards.drain(n..).collect();
         for old in gone.iter().rev() {
-            retire(lark, &old.id, GOES_ON_BELOW).await;
+            retire(lark, old, GOES_ON_BELOW).await;
         }
         self.cards.extend(sent);
     }
@@ -361,49 +384,110 @@ impl Written {
         }
     }
 
-    /// `part` in card `id`, or in a new card (the `n`th) when none: its
-    /// message id. When `patient`, again after each wait Lark asks for.
+    /// `part` in card `old`, or in a new card entity (the `n`th) that
+    /// streams, when none: what it shows. A card whose text alone changes
+    /// streams it, while it streams; else it is made anew. When `patient`,
+    /// again after each wait Lark asks for, and a card that cannot stream
+    /// now is made anew.
     async fn put(
         &self,
         lark: &LarkClient,
-        id: Option<&str>,
+        old: Option<&Shown>,
         n: usize,
         part: &str,
         buttons: &[Vec<types::Button>],
         patient: bool,
-    ) -> anyhow::Result<String> {
-        let shown = card::text_card(part, buttons, &self.to).to_string();
-        match id {
-            Some(id) => lark
-                .update_card(id, &shown, patient)
-                .await
-                .map(|()| id.to_string()),
-            None => lark
+    ) -> anyhow::Result<Shown> {
+        let card = card::text_card(part, buttons, &self.to);
+        let shown = |id: &str, entity: Option<&String>, streams: bool| Shown {
+            id: id.to_string(),
+            card: entity.cloned(),
+            text: part.to_string(),
+            buttons: !buttons.is_empty(),
+            streams,
+        };
+        let Some(old) = old else {
+            let entity = match lark.create_card(&card::streaming(card), patient).await {
+                Ok(entity) => entity,
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if e.downcast_ref::<Refused>()
+                        .is_some_and(|r| r.code == NO_PERMISSION)
+                        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        warn!(
+                            "lark: replies being written need the cardkit:card:write permission; grant it and publish a version of the app"
+                        );
+                    }
+                    return Err(e);
+                }
+            };
+            let sent = lark
                 .post_message(
                     self.answers_of(n),
                     self.route(),
                     "interactive",
-                    &shown,
+                    &card::entity(&entity).to_string(),
                     patient,
                 )
+                .await?;
+            return Ok(shown(&sent.message_id, Some(&entity), true));
+        };
+        if let Some(entity) = &old.card
+            && old.streams
+            && old.buttons != buttons.is_empty()
+        {
+            match lark
+                .stream_text(entity, card::TEXT_ID, &card::escaped(part), patient)
                 .await
-                .map(|s| s.message_id),
+            {
+                Ok(()) => return Ok(shown(&old.id, Some(entity), true)),
+                Err(e)
+                    if !patient
+                        && !e
+                            .downcast_ref::<Refused>()
+                            .is_some_and(|r| STREAMING_ENDED.contains(&r.code)) =>
+                {
+                    return Err(e);
+                }
+                Err(e) => {
+                    debug!(error = %format!("{e:#}"), "lark: a card could not stream; making it anew");
+                }
+            }
         }
+        remake(lark, old, &card, patient).await?;
+        Ok(shown(&old.id, old.card.as_ref(), false))
     }
 
-    /// Take the buttons off its last card; its text stays.
+    /// Take the buttons off its last card, its text staying, and end its
+    /// cards' streaming.
     async fn drop_buttons(&mut self, lark: &LarkClient) {
-        let Some(n) = self.cards.len().checked_sub(1) else {
-            return;
-        };
-        let Shown { id, text, buttons } = self.cards[n].clone();
-        if !buttons {
-            return;
+        if let Some(n) = self.cards.len().checked_sub(1)
+            && self.cards[n].buttons
+        {
+            let old = self.cards[n].clone();
+            match self.put(lark, Some(&old), n, &old.text, &[], true).await {
+                Ok(shown) => self.cards[n] = shown,
+                Err(e) => {
+                    debug!(error = %format!("{e:#}"), "lark: the buttons could not be taken off");
+                }
+            }
         }
-        match self.put(lark, Some(&id), n, &text, &[], true).await {
-            Ok(_) => self.cards[n].buttons = false,
-            Err(e) => {
-                debug!(error = %format!("{e:#}"), "lark: the buttons could not be taken off");
+        self.close(lark).await;
+    }
+
+    /// Its cards that still stream made to stop: Lark shows them as they are.
+    async fn close(&mut self, lark: &LarkClient) {
+        for shown in &mut self.cards {
+            let Some(entity) = shown.card.as_deref().filter(|_| shown.streams) else {
+                continue;
+            };
+            match lark.stop_streaming(entity, true).await {
+                Ok(()) => shown.streams = false,
+                Err(e) => {
+                    debug!(error = %format!("{e:#}"), "lark: a card's streaming could not be ended");
+                }
             }
         }
     }
@@ -417,25 +501,24 @@ const ENDS_ABOVE: &str = "(The reply ends above.)";
 /// What one whose text was sent again below says, then.
 const GOES_ON_BELOW: &str = "(The reply goes on below.)";
 
-/// Card `id`, no longer needed, made to show nothing, or `line` when Lark
+/// Card `old`, no longer needed, made to show nothing, or `line` when Lark
 /// refuses a card that shows nothing; taken down only when that fails too,
 /// as a recall may show in the chat.
-async fn retire(lark: &LarkClient, id: &str, line: &str) {
-    let blank = card::bare(RETIRED).to_string();
-    match lark.update_card(id, &blank, true).await {
+async fn retire(lark: &LarkClient, old: &Shown, line: &str) {
+    match remake(lark, old, &card::bare(RETIRED), true).await {
         Ok(()) => return,
         Err(e) if e.downcast_ref::<Refused>().is_some() => {
-            if lark
-                .update_card(id, &card::bare(line).to_string(), true)
-                .await
-                .is_ok()
-            {
+            let done = Shown {
+                streams: false,
+                ..old.clone()
+            };
+            if remake(lark, &done, &card::bare(line), true).await.is_ok() {
                 return;
             }
         }
         Err(_) => {}
     }
-    if let Err(e) = lark.delete_message(id).await {
+    if let Err(e) = lark.delete_message(&old.id).await {
         debug!(error = %format!("{e:#}"), "lark: a card of a reply could not be taken down");
     }
 }
@@ -667,6 +750,7 @@ impl Replies {
         if o.partial {
             live.part = true;
         } else {
+            live.written.close(lark).await;
             self.end(reply.clone());
         }
         shown
@@ -680,8 +764,10 @@ mod tests {
     fn shown(text: &str, buttons: bool) -> Shown {
         Shown {
             id: format!("om_{text}"),
+            card: Some(format!("card_{text}")),
             text: text.into(),
             buttons,
+            streams: true,
         }
     }
 
@@ -936,5 +1022,166 @@ mod tests {
         // A frame of a reply that ended shows nothing.
         replies.writing(&lark, w("late", false)).await;
         assert!(!replies.any());
+    }
+
+    /// A Lark that takes card entities, and says a card's streaming ended
+    /// when one is to stream `ended`: each call it got, its method, path
+    /// and body.
+    async fn card_lark() -> (
+        std::sync::Arc<LarkClient>,
+        std::sync::Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
+    ) {
+        use axum::extract::{Request, State};
+        type Got = std::sync::Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
+        let got: Got = std::sync::Arc::default();
+        let app = axum::Router::new()
+            .fallback(|State(got): State<Got>, req: Request| async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                got.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let data = match (method.as_str(), path.as_str()) {
+                    ("POST", "/open-apis/cardkit/v1/cards") => serde_json::json!({"card_id": "c1"}),
+                    ("POST", "/open-apis/im/v1/messages") => {
+                        serde_json::json!({"message_id": "om_1", "chat_id": "oc_1"})
+                    }
+                    _ if body["content"] == "ended" => {
+                        return axum::Json(serde_json::json!({"code": 300_309, "msg": "closed"}));
+                    }
+                    _ => serde_json::json!({}),
+                };
+                axum::Json(serde_json::json!({"code": 0, "msg": "", "data": data}))
+            })
+            .with_state(std::sync::Arc::clone(&got));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let lark =
+            LarkClient::unauthenticated(format!("http://{at}"), "a".into(), "s".into()).unwrap();
+        (lark, got)
+    }
+
+    #[tokio::test]
+    async fn a_reply_streams_in_a_card_entity_made_anew_when_its_buttons_change() {
+        let (lark, got) = card_lark().await;
+        let mut written = Written::new("rid", "lark:on_a", ("union_id", "on_a".into()), None);
+        let stop = vec![vec![types::Button {
+            label: "Stop".into(),
+            data: "stop#rid".into(),
+        }]];
+        let parts = |p: &str| vec![p.to_string()];
+        written
+            .put_all(&lark, &parts("Hel"), &stop, false)
+            .await
+            .unwrap();
+        written
+            .put_all(&lark, &parts("Hello"), &stop, false)
+            .await
+            .unwrap();
+        written
+            .put_all(&lark, &parts("Hello."), &[], true)
+            .await
+            .unwrap();
+        let calls: Vec<(String, String)> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| (m.clone(), p.clone()))
+            .collect();
+        let call = |m: &str, p: &str| (m.to_string(), p.to_string());
+        assert_eq!(
+            calls,
+            [
+                call("POST", "/open-apis/cardkit/v1/cards"),
+                call("POST", "/open-apis/im/v1/messages"),
+                call(
+                    "PUT",
+                    "/open-apis/cardkit/v1/cards/c1/elements/text/content"
+                ),
+                call("PATCH", "/open-apis/cardkit/v1/cards/c1/settings"),
+                call("PUT", "/open-apis/cardkit/v1/cards/c1"),
+            ]
+        );
+        let bodies: Vec<serde_json::Value> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        let created: serde_json::Value =
+            serde_json::from_str(bodies[0]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(created["config"]["streaming_mode"], true);
+        let sent: serde_json::Value =
+            serde_json::from_str(bodies[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"type": "card", "data": {"card_id": "c1"}})
+        );
+        assert_eq!(bodies[2]["content"], "Hello");
+        // Each change of the card comes after the one before it.
+        let sequences: Vec<u64> = bodies[2..]
+            .iter()
+            .map(|b| b["sequence"].as_u64().unwrap())
+            .collect();
+        assert!(sequences.windows(2).all(|w| w[0] < w[1]), "{sequences:?}");
+        assert_eq!(
+            written.cards,
+            [Shown {
+                id: "om_1".into(),
+                card: Some("c1".into()),
+                text: "Hello.".into(),
+                buttons: false,
+                streams: false,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_s_cards_stop_streaming_when_it_ends() {
+        let (lark, got) = card_lark().await;
+        let mut written = Written::new("rid", "lark:on_a", ("union_id", "on_a".into()), None);
+        written.cards = vec![shown("a", false), shown("b", false)];
+        written.cards[1].streams = false;
+        written.drop_buttons(&lark).await;
+        let paths: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(paths, ["PATCH /open-apis/cardkit/v1/cards/card_a/settings"]);
+        assert!(written.cards.iter().all(|c| !c.streams));
+    }
+
+    #[tokio::test]
+    async fn a_card_whose_streaming_ended_is_made_anew() {
+        let (lark, got) = card_lark().await;
+        let mut written = Written::new("rid", "lark:on_a", ("union_id", "on_a".into()), None);
+        written.cards = vec![shown("Hel", false)];
+        written
+            .put_all(&lark, &["ended".to_string()], &[], false)
+            .await
+            .unwrap();
+        let paths: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "PUT /open-apis/cardkit/v1/cards/card_Hel/elements/text/content",
+                "PATCH /open-apis/cardkit/v1/cards/card_Hel/settings",
+                "PUT /open-apis/cardkit/v1/cards/card_Hel",
+            ]
+        );
+        assert!(!written.cards[0].streams);
     }
 }

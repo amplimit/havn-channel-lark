@@ -303,6 +303,87 @@ impl LarkClient {
         self.call(req, patient, patient).await.map(|_| ())
     }
 
+    /// A card entity (`CardKit`) of card JSON `card`: its id, which a
+    /// message sends it by ([`crate::card::entity`]) and which updates it.
+    pub async fn create_card(&self, card: &serde_json::Value, patient: bool) -> Result<String> {
+        let req = self
+            .http
+            .post(self.url("/open-apis/cardkit/v1/cards"))
+            .json(&json!({ "type": "card_json", "data": card.to_string() }));
+        let data = self.call(req, patient, patient).await?;
+        data.get("card_id")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from)
+            .context("a card entity without its card_id")
+    }
+
+    /// Element `element` of card entity `card_id` made to show `content`:
+    /// while the card's streaming mode is on, Lark writes it out from what
+    /// it showed, and its limit of 10 changes a second of a card does not
+    /// hold it up.
+    pub async fn stream_text(
+        &self,
+        card_id: &str,
+        element: &str,
+        content: &str,
+        patient: bool,
+    ) -> Result<()> {
+        let sequence = card_sequence();
+        let req = self
+            .http
+            .put(self.url_of(&[
+                "open-apis",
+                "cardkit",
+                "v1",
+                "cards",
+                card_id,
+                "elements",
+                element,
+                "content",
+            ]))
+            .json(&json!({
+                "content": content,
+                "sequence": sequence,
+                "uuid": format!("{card_id}-{sequence}"),
+            }));
+        self.call(req, patient, patient).await.map(|_| ())
+    }
+
+    /// Card entity `card_id`'s streaming mode turned off: it shows its text
+    /// as it is, and may be made anew.
+    pub async fn stop_streaming(&self, card_id: &str, patient: bool) -> Result<()> {
+        let sequence = card_sequence();
+        let settings = json!({ "config": { "streaming_mode": false } }).to_string();
+        let req = self
+            .http
+            .patch(self.url_of(&["open-apis", "cardkit", "v1", "cards", card_id, "settings"]))
+            .json(&json!({
+                "settings": settings,
+                "sequence": sequence,
+                "uuid": format!("{card_id}-{sequence}"),
+            }));
+        self.call(req, patient, patient).await.map(|_| ())
+    }
+
+    /// Card entity `card_id` made card JSON `card`.
+    pub async fn set_card(
+        &self,
+        card_id: &str,
+        card: &serde_json::Value,
+        patient: bool,
+    ) -> Result<()> {
+        let sequence = card_sequence();
+        let req = self
+            .http
+            .put(self.url_of(&["open-apis", "cardkit", "v1", "cards", card_id]))
+            .json(&json!({
+                "card": { "type": "card_json", "data": card.to_string() },
+                "sequence": sequence,
+                "uuid": format!("{card_id}-{sequence}"),
+            }));
+        self.call(req, patient, patient).await.map(|_| ())
+    }
+
     /// Take down message `message_id`, which the bot sent.
     pub async fn delete_message(&self, message_id: &str) -> Result<()> {
         let req = self
@@ -803,6 +884,13 @@ impl LarkClient {
     }
 }
 
+/// The `sequence` of a change of a card entity: Lark takes a card's
+/// changes in the order of theirs, and refuses one not after the last.
+fn card_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Spawn the proactive token refresher. Refreshes `TOKEN_REFRESH_MARGIN`
 /// before each token's stated expiry; on failure retries soon. Runs for
 /// the process lifetime.
@@ -825,10 +913,15 @@ pub fn spawn_token_refresher(client: Arc<LarkClient>, initial_expire_s: u64) {
     });
 }
 
+/// A card entity cannot change while a press of it is answered: to wait
+/// for, as for slowing down.
+const CARD_PRESSED: i64 = 200_810;
+
 /// How long to wait before sending again, when Lark said to slow down
-/// (HTTP 429, or one of its frequency-limit codes) and the message was sent
-/// again `tries` times so far: the seconds Lark asks for, else 1, 2, 4, ...;
-/// `None` when it did not say so, or after [`SLOW_DOWN_TRIES`].
+/// (HTTP 429, one of its frequency-limit codes, or [`CARD_PRESSED`]) and
+/// the message was sent again `tries` times so far: the seconds Lark asks
+/// for, else 1, 2, 4, ...; `None` when it did not say so, or after
+/// [`SLOW_DOWN_TRIES`].
 fn slowed_down(
     status: reqwest::StatusCode,
     code: i64,
@@ -836,7 +929,10 @@ fn slowed_down(
     tries: u32,
 ) -> Option<Duration> {
     let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || matches!(code, FREQUENCY_LIMIT | MESSAGE_FREQUENCY_LIMIT);
+        || matches!(
+            code,
+            FREQUENCY_LIMIT | MESSAGE_FREQUENCY_LIMIT | CARD_PRESSED
+        );
     if !limited || tries >= SLOW_DOWN_TRIES {
         return None;
     }
@@ -1147,6 +1243,11 @@ mod tests {
         );
         // Not a limit, or tried enough.
         assert_eq!(slowed_down(ok, 0, None, 0), None);
+        // A card entity being pressed is waited for.
+        assert_eq!(
+            slowed_down(ok, CARD_PRESSED, None, 0),
+            Some(Duration::from_secs(1))
+        );
         let (a, b) = (message_uuid(), message_uuid());
         assert!(a != b && a.len() <= 50 && b.len() <= 50);
         assert_eq!(slowed_down(bad, 230_013, Some(1), 0), None);

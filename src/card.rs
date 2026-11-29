@@ -30,6 +30,13 @@ const LABEL_CHARS: usize = 100;
 /// Options of a question shown as a menu at most; past that, its text alone.
 pub const OPTIONS_MAX: usize = 50;
 
+/// The id of a card's Markdown element, which a card entity streams.
+pub const TEXT_ID: &str = "text";
+/// How fast Lark writes out a streaming card's text: this many characters
+/// every so many milliseconds, and all it is behind by when more comes.
+const PRINT_STEP: u32 = 4;
+const PRINT_EVERY_MS: u32 = 30;
+
 /// The key of a press's `value` that holds what it sends back, the
 /// recipient it was sent to, and what it is.
 pub const SAID: &str = "said";
@@ -326,7 +333,24 @@ pub fn bare(markdown: &str) -> Value {
 }
 
 fn markdown_element(markdown: &str) -> Value {
-    json!({ "tag": "markdown", "content": escaped(markdown) })
+    json!({ "tag": "markdown", "element_id": TEXT_ID, "content": escaped(markdown) })
+}
+
+/// `card` with its streaming mode on, for a card entity: Lark writes out
+/// the text of its Markdown as it comes, for 10 minutes from the start.
+pub fn streaming(mut card: Value) -> Value {
+    card["config"]["streaming_mode"] = json!(true);
+    card["config"]["streaming_config"] = json!({
+        "print_frequency_ms": { "default": PRINT_EVERY_MS },
+        "print_step": { "default": PRINT_STEP },
+        "print_strategy": "fast",
+    });
+    card
+}
+
+/// What a message sends card entity `card_id` as.
+pub fn entity(card_id: &str) -> Value {
+    json!({ "type": "card", "data": { "card_id": card_id } })
 }
 
 fn button(label: &str, value: Value) -> Value {
@@ -446,6 +470,18 @@ mod tests {
         // A table in code is not one.
         let fenced = format!("```\n{}```", table.repeat(6));
         assert_eq!(split(&fenced).len(), 1);
+    }
+
+    #[test]
+    fn a_card_entity_streams_its_markdown() {
+        let card = streaming(text_card("hi", &[], "lark:on_a"));
+        assert_eq!(card["config"]["streaming_mode"], true);
+        assert_eq!(card["config"]["streaming_config"]["print_strategy"], "fast");
+        assert_eq!(card["body"]["elements"][0]["element_id"], TEXT_ID);
+        assert_eq!(
+            entity("7371"),
+            json!({"type": "card", "data": {"card_id": "7371"}})
+        );
     }
 
     #[test]
