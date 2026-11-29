@@ -70,10 +70,18 @@ Who the bot answers is set on the account as for any channel (`dm_policy`, `allo
 ### 3. This daemon
 
 ```bash
+VERSION=0.2.17
+asset="havn-channel-lark-$(uname -m)-unknown-linux-musl.tar.gz"
+base="https://github.com/amplimit/havn-channel-lark/releases/download/v$VERSION"
+curl -fL -O "$base/$asset" -O "$base/$asset.sha256"
+sha256sum -c "$asset.sha256"
+tar -xzf "$asset"
+sudo install -m 755 havn-channel-lark /usr/local/bin/
 cp config.example.toml config.toml   # then fill it in
-cargo build --release
-./target/release/havn-channel-lark --config ./config.toml
+havn-channel-lark --config ./config.toml
 ```
+
+Or build it from source: `cargo build --release --locked`, then run `target/release/havn-channel-lark`.
 
 The `adapter_token` in `config.toml` must equal the random string you gave `havn credential add`.
 
