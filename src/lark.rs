@@ -913,14 +913,15 @@ pub fn spawn_token_refresher(client: Arc<LarkClient>, initial_expire_s: u64) {
     });
 }
 
-/// How long to wait before sending again, when Lark said to slow down
-/// (HTTP 429, or one of its frequency-limit codes) and the message was sent
-/// again `tries` times so far: the seconds Lark asks for, else 1, 2, 4, ...;
-/// `None` when it did not say so, or after [`SLOW_DOWN_TRIES`].
-/// A card entity cannot change while a press of it is answered: to wait for, as for
-/// slowing down.
+/// A card entity cannot change while a press of it is answered: to wait
+/// for, as for slowing down.
 const CARD_PRESSED: i64 = 200_810;
 
+/// How long to wait before sending again, when Lark said to slow down
+/// (HTTP 429, one of its frequency-limit codes, or [`CARD_PRESSED`]) and
+/// the message was sent again `tries` times so far: the seconds Lark asks
+/// for, else 1, 2, 4, ...; `None` when it did not say so, or after
+/// [`SLOW_DOWN_TRIES`].
 fn slowed_down(
     status: reqwest::StatusCode,
     code: i64,

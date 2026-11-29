@@ -8,13 +8,15 @@
 //! Lark writes out from what it showed, and the
 //! card is made anew, its streaming ended, when its buttons change; Lark
 //! ends a card's streaming 10 minutes from its start, and the card is made
-//! anew each time after that. A reply's cards stop streaming when it ends. The text the model writes before it uses a
-//! tool stays as a card of its own, the reply going on below it, and the
-//! finished reply takes the place of what was shown, without the button.
+//! anew each time after that. A reply's cards stop streaming when it
+//! ends. The text the model writes before it uses a tool stays as a card
+//! of its own, the reply going on below it, and the finished reply takes
+//! the place of what was shown, without the button.
 //!
-//! A reply is updated at most every [`LIVE_EVERY`] (Lark takes 10 changes a
-//! second of a card that does not stream). An update Lark asks to slow down for waits for the
-//! next one, and one it refuses otherwise waits for the text to change; the
+//! A reply is updated at most every [`LIVE_EVERY`] (Lark takes 1000
+//! changes of cards a minute of an app). An update Lark asks to slow down
+//! for waits for the next one, and one it refuses otherwise waits for the
+//! text to change; the
 //! finished reply waits as Lark asks, in its chat's worker only, and what
 //! cannot be put in its cards goes in new ones.
 //!
