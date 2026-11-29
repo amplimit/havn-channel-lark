@@ -1079,14 +1079,27 @@ async fn quote_of(
     ))
 }
 
-/// Whether `text` starts as a command does, a `/` and a name: the gateway
-/// takes more than the commands it lists (their other names, `/cmd@bot`),
-/// and answers one it does not know.
+/// Whether the gateway takes `text` as a command, as its `commands::parse`
+/// does: one line of `/name` or `/name@bot`, then what it takes, its name
+/// of at most 32 letters, digits and `_`, and not `/start`. It takes more
+/// than the commands it lists (their other names, `/cmd@bot`), and answers
+/// one it does not know.
 fn typed_command(text: &str) -> bool {
-    text.trim_start()
-        .strip_prefix('/')
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_alphanumeric())
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    if text.contains('\n') {
+        return false;
+    }
+    let head = rest.split(char::is_whitespace).next().unwrap_or_default();
+    let name = match head.split_once('@') {
+        Some((name, bot)) if word(bot) => name,
+        Some(_) => return false,
+        None => head,
+    };
+    word(name) && name.len() <= 32 && !name.eq_ignore_ascii_case("start")
 }
 
 /// `content` with `line` before its text.
@@ -2913,6 +2926,10 @@ mod tests {
         assert_eq!(item_text(&item), "@Ann hi");
         assert!(typed_command("/clear") && typed_command(" /cmd@bot x"));
         assert!(!typed_command("/ hi") && !typed_command("a /b") && !typed_command(""));
+        // What the gateway takes as a message.
+        assert!(!typed_command("/etc/nginx/nginx.conf still fails"));
+        assert!(!typed_command("/fix this\nand that") && !typed_command("/start"));
+        assert!(!typed_command("/cmd@") && !typed_command("/caf\u{e9}"));
         assert_eq!(quoted("abc", 2), "\"ab\u{2026}\"");
         assert_eq!(quoted("a\"]", 5), "\"a\\\"]\"");
         assert_eq!(
