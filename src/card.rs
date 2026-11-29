@@ -20,6 +20,9 @@ use crate::types::{Button, Poll};
 /// under 30 KB, and a character of Chinese is three bytes of it.
 pub const PART_CHARS: usize = 4000;
 
+/// Tables in one card at most: Lark's rich text element shows four.
+const TABLES_MAX: usize = 4;
+
 /// Buttons in one card at most (Lark takes 200 elements a card).
 const BUTTONS_MAX: usize = 25;
 /// Characters of a button's text at most (Lark's 100).
@@ -38,9 +41,10 @@ pub const ANSWER: &str = "answer";
 /// The name of a question's menu in the form it is in.
 pub const CHOICES: &str = "choices";
 
-/// `text` as card parts of at most [`PART_CHARS`]: cut at a paragraph,
-/// else a line, else a word, else anywhere; a code block cut in two is
-/// closed in one part and opened again, with its language, in the next.
+/// `text` as card parts of at most [`PART_CHARS`] and [`TABLES_MAX`]
+/// tables: cut at a paragraph, else a line, else a word,
+/// else anywhere, and before a table past the last; a code block cut in two
+/// is closed in one part and opened again, with its language, in the next.
 pub fn split(text: &str) -> Vec<String> {
     let text = text.trim_end();
     let mut parts = Vec::new();
@@ -53,11 +57,17 @@ pub fn split(text: &str) -> Vec<String> {
         let budget = PART_CHARS
             .saturating_sub(head.chars().count() + "\n```".len())
             .max(1);
-        if rest.chars().count() <= budget {
+        let table = table_past(rest, fence.is_some());
+        if table.is_none() && rest.chars().count() <= budget {
             parts.push(format!("{head}{rest}"));
             break;
         }
-        let cut = cut_at(rest, budget);
+        let mut cut = cut_at(rest, budget);
+        if let Some(at) = table
+            && at < cut
+        {
+            cut = at;
+        }
         let (part, remaining) = rest.split_at(cut);
         let open = fence_after(fence.clone(), part);
         let mut piece = format!("{head}{}", part.trim_end());
@@ -94,6 +104,52 @@ fn cut_at(text: &str, budget: usize) -> usize {
         }
     }
     limit
+}
+
+/// Where in `text` the table after the first [`TABLES_MAX`] starts, its
+/// header line, outside code (`fenced`: `text` starts in a code block).
+fn table_past(text: &str, mut fenced: bool) -> Option<usize> {
+    let delimiter = |line: &str| {
+        line.contains('|')
+            && line.contains('-')
+            && line
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    };
+    let mut tables = 0;
+    let mut at = 0;
+    // The line before, which a delimiter row under it makes a header.
+    let mut header: Option<(usize, &str)> = None;
+    // A table's rows go on while they have a `|`.
+    let mut in_table = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        // As `fence_after` takes fences: one that closes on its own line,
+        // as ```x```, opens none.
+        let fence = trimmed.starts_with("```") && (fenced || !trimmed[3..].contains("```"));
+        if fence {
+            fenced = !fenced;
+            header = None;
+            in_table = false;
+        } else if !(fenced || in_table && trimmed.contains('|')) {
+            if delimiter(trimmed)
+                && let Some((start, head)) = header
+                && head.contains('|')
+            {
+                tables += 1;
+                if tables > TABLES_MAX {
+                    return Some(start);
+                }
+                header = None;
+                in_table = true;
+            } else {
+                header = Some((at, line));
+                in_table = false;
+            }
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// Whether a code block is open after `part`, which began with `open`:
@@ -176,6 +232,13 @@ fn escape_text(text: &str, out: &mut String) {
             c => out.push(c),
         }
     }
+}
+
+/// `markdown` as a rich text message (`post`) in one `md` element, which
+/// Lark renders as Markdown: what a card Lark refuses goes as. Its tags are
+/// taken apart as [`plain`]'s.
+pub fn post(markdown: &str) -> Value {
+    json!({ "zh_cn": { "content": [[{ "tag": "md", "text": plain(markdown) }]] } })
 }
 
 /// `text` for a plain text message, its tags taken apart so it mentions no
@@ -362,6 +425,36 @@ mod tests {
         let parts = split(&text);
         assert!(parts.len() > 1);
         assert!(parts.iter().all(|p| p.chars().count() <= PART_CHARS));
+    }
+
+    #[test]
+    fn a_part_holds_at_most_four_tables() {
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+        let text = format!("intro\n\n{}", table.repeat(6));
+        let parts = split(&text);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(table_past(&parts[0], false), None);
+        assert_eq!(parts[0].matches("|---|").count(), 4);
+        assert!(parts[1].starts_with("| a | b |"));
+        assert_eq!(parts[1].matches("|---|").count(), 2);
+        // A row of dashes in a table is a row of it.
+        let dashes = format!("| a | b |\n|---|---|\n{}\n", "| - | - |\n".repeat(8));
+        assert_eq!(table_past(&dashes, false), None);
+        // A fence that closes on its own line opens no code.
+        let one_line = format!("```x```\n\n{}", table.repeat(6));
+        assert_eq!(split(&one_line).len(), 2);
+        // A table in code is not one.
+        let fenced = format!("```\n{}```", table.repeat(6));
+        assert_eq!(split(&fenced).len(), 1);
+    }
+
+    #[test]
+    fn a_refused_card_goes_as_markdown_in_rich_text() {
+        let v = post("**hi** <at id=all></at>");
+        assert_eq!(
+            v["zh_cn"]["content"][0][0],
+            json!({"tag": "md", "text": "**hi** <\u{200b}at id=all><\u{200b}/at>"})
+        );
     }
 
     #[test]

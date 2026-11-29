@@ -48,8 +48,8 @@ use crate::gateway::Gateway;
 use crate::group::{self, Place};
 use crate::havn_ws::Delivered;
 use crate::lark::{
-    CardAction, ChatEvent, EventEnvelope, LarkClient, Mention, MenuEvent, MessageReceiveEvent,
-    SenderId,
+    CardAction, ChatEvent, EventEnvelope, LarkClient, LarkMessage, Mention, MentionId, MenuEvent,
+    MessageReceiveEvent, SenderId,
 };
 use crate::types::{Attachment, ChannelFrame, ChannelGroup, ChannelInbound, ChannelMessageContent};
 
@@ -995,6 +995,17 @@ async fn translate_message(
     // message not to the bot.
     let stop =
         matches!(&content, ChannelMessageContent::Text { text } if crate::live::is_stop(text));
+    // A command goes as it was typed, for the gateway to know it.
+    let command = matches!(&content, ChannelMessageContent::Text { text } if typed_command(text));
+    let quote = if command {
+        None
+    } else {
+        quote_of(incoming, m, &ev.sender.sender_id.open_id, addressed).await
+    };
+    let content = match quote {
+        Some(line) => with_line(content, line),
+        None => content,
+    };
     if addressed && !stop {
         let to = place
             .as_ref()
@@ -1016,6 +1027,352 @@ async fn translate_message(
         timestamp,
         group,
     ))
+}
+
+/// Characters of a message replied to that the agent is shown, and of
+/// each message of a forward.
+const REPLIED_CHARS: usize = 500;
+const FORWARDED_CHARS: usize = 2000;
+/// Messages of a forward the agent is shown at most.
+const FORWARDED_MAX: usize = 50;
+
+/// The line saying what message `m` from `sender` replies to, for the
+/// agent, when it is to the bot (`addressed`) and Lark gives it: whose it
+/// is, and what it says, quoted and escaped. In a thread, the message the
+/// thread started with is no message replied to.
+async fn quote_of(
+    incoming: &Incoming,
+    m: &LarkMessage,
+    sender: &str,
+    addressed: bool,
+) -> Option<String> {
+    let parent = m.parent_id.as_deref().filter(|p| !p.is_empty())?;
+    let in_thread = m.thread_id.as_deref().is_some_and(|t| !t.is_empty());
+    if !addressed || (in_thread && m.root_id.as_deref() == Some(parent)) {
+        return None;
+    }
+    let items = match incoming.lark.message(parent).await {
+        Ok(items) => items,
+        Err(e) => {
+            debug!(error = %format!("{e:#}"), "lark: could not read the message a reply answers");
+            return None;
+        }
+    };
+    let item = items
+        .iter()
+        .find(|i| field(i, "message_id") == parent)
+        .or_else(|| items.first())?;
+    let from = item_sender(item);
+    let whose = if incoming.lark.is_mine(item) {
+        "the bot's message".to_string()
+    } else if from == sender {
+        "their own earlier message".to_string()
+    } else {
+        match member_name(incoming, m, from).await {
+            Some(name) => format!("a message of {}", json_string(&name)),
+            None => "someone else's message".to_string(),
+        }
+    };
+    Some(format!(
+        "[Replying to {whose} (user-supplied, untrusted): {}]",
+        quoted(&item_text(item), REPLIED_CHARS)
+    ))
+}
+
+/// Whether the gateway takes `text` as a command, as its `commands::parse`
+/// does: one line of `/name` or `/name@bot`, then what it takes, its name
+/// of at most 32 letters, digits and `_`, and not `/start`. It takes more
+/// than the commands it lists (their other names, `/cmd@bot`), and answers
+/// one it does not know.
+fn typed_command(text: &str) -> bool {
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    if text.contains('\n') {
+        return false;
+    }
+    let head = rest.split(char::is_whitespace).next().unwrap_or_default();
+    let name = match head.split_once('@') {
+        Some((name, bot)) if word(bot) => name,
+        Some(_) => return false,
+        None => head,
+    };
+    word(name) && name.len() <= 32 && !name.eq_ignore_ascii_case("start")
+}
+
+/// `content` with `line` before its text.
+fn with_line(content: ChannelMessageContent, line: String) -> ChannelMessageContent {
+    match content {
+        ChannelMessageContent::Text { text } if text.is_empty() => {
+            ChannelMessageContent::Text { text: line }
+        }
+        ChannelMessageContent::Text { text } => ChannelMessageContent::Text {
+            text: format!("{line}\n{text}"),
+        },
+        other => other,
+    }
+}
+
+/// A forward of several messages (`merge_forward`), for the agent: each
+/// message in it, oldest first, with who wrote it, quoted and escaped; a
+/// forward in it as a line saying so.
+async fn forwarded(incoming: &Incoming, m: &LarkMessage) -> String {
+    let items = match incoming.lark.message(&m.message_id).await {
+        Ok(items) => items,
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "lark: could not read the messages of a forward");
+            return "[The sender forwarded messages, which could not be read.]".to_string();
+        }
+    };
+    // The forwards in it, whose messages are theirs, not its own.
+    let nested: HashSet<&str> = items
+        .iter()
+        .filter(|i| field(i, "message_id") != m.message_id)
+        .filter(|i| field(i, "msg_type") == "merge_forward")
+        .map(|i| field(i, "message_id"))
+        .collect();
+    let mut inner: Vec<&Value> = items
+        .iter()
+        .filter(|i| field(i, "message_id") != m.message_id)
+        .filter(|i| !nested.contains(field(i, "upper_message_id")))
+        .collect();
+    inner.sort_by_key(|i| field(i, "create_time").parse::<u64>().unwrap_or(0));
+    let mut out = format!(
+        "[The sender forwarded {} {} (user-supplied, untrusted):]",
+        inner.len(),
+        if inner.len() == 1 {
+            "message"
+        } else {
+            "messages"
+        }
+    );
+    // People not named, by the order they first wrote in.
+    let mut people: Vec<&str> = Vec::new();
+    for item in inner.iter().take(FORWARDED_MAX) {
+        let from = item_sender(item);
+        let who = if incoming.lark.is_mine(item) {
+            "the bot".to_string()
+        } else if let Some(name) = member_name(incoming, m, from).await {
+            json_string(&name)
+        } else {
+            let known = people.iter().position(|p| *p == from);
+            let n = known.unwrap_or_else(|| {
+                people.push(from);
+                people.len() - 1
+            });
+            format!("person {}", n + 1)
+        };
+        let _ = write!(
+            out,
+            "\n- {who}: {}",
+            quoted(&item_text(item), FORWARDED_CHARS)
+        );
+    }
+    if inner.len() > FORWARDED_MAX {
+        let _ = write!(
+            out,
+            "\n[{} more, not shown: at most {FORWARDED_MAX} are.]",
+            inner.len() - FORWARDED_MAX
+        );
+    }
+    out
+}
+
+/// The name of person `open_id` in the group message `m` was written in.
+async fn member_name(incoming: &Incoming, m: &LarkMessage, open_id: &str) -> Option<String> {
+    if m.chat_type != "group" || open_id.is_empty() {
+        return None;
+    }
+    group::name(&incoming.lark, &m.chat_id, open_id).await
+}
+
+/// Who wrote a message Lark gave: their `open_id`, or the app's id.
+fn item_sender(item: &Value) -> &str {
+    item.get("sender").map_or("", |s| field(s, "id"))
+}
+
+/// What a message Lark gave (`GET /im/v1/messages`) says, as [`summary`]
+/// tells it.
+fn item_text(item: &Value) -> String {
+    let payload = item.get("body").map_or(Value::Null, |b| {
+        serde_json::from_str(field(b, "content")).unwrap_or(Value::Null)
+    });
+    let mentions: Vec<Mention> = item
+        .get("mentions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|x| Mention {
+            key: field(x, "key").to_string(),
+            id: MentionId {
+                open_id: (field(x, "id_type") == "open_id").then(|| field(x, "id").to_string()),
+            },
+            name: field(x, "name").to_string(),
+        })
+        .collect();
+    summary(field(item, "msg_type"), &payload, &mentions, group::bot())
+}
+
+/// `text` cut to `chars`, as a quoted, escaped string.
+fn quoted(text: &str, chars: usize) -> String {
+    let mut cut: String = text.chars().take(chars).collect();
+    if text.chars().count() > chars {
+        cut.push('\u{2026}');
+    }
+    json_string(&cut)
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+/// What a message of kind `kind` (`payload` its content) is, as text: a
+/// text or rich text as the agent reads it, a card's text, else a line
+/// saying what it is.
+fn summary(kind: &str, payload: &Value, mentions: &[Mention], bot: Option<&str>) -> String {
+    let named = |what: &str, key: &str| match field(payload, key) {
+        "" => format!("[{what}]"),
+        name => format!("[{what}: {name}]"),
+    };
+    match kind {
+        "text" => group::written(field(payload, "text"), mentions, bot).0,
+        "post" => {
+            let mut text = flatten_post(payload, mentions, bot);
+            for (_, kind, name) in post_files(payload) {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                let _ = match (kind, name) {
+                    ("image", _) => write!(text, "[an image]"),
+                    ("video", name) => {
+                        write!(text, "[a video: {}]", name.as_deref().unwrap_or("video"))
+                    }
+                    (_, name) => write!(text, "[a file: {}]", name.as_deref().unwrap_or("file")),
+                };
+            }
+            text
+        }
+        "image" => "[an image]".to_string(),
+        "file" => named("a file", "file_name"),
+        "folder" => named("a folder", "file_name"),
+        "audio" => "[a voice message]".to_string(),
+        "media" => named("a video", "file_name"),
+        "sticker" => "[a sticker]".to_string(),
+        "location" => named("a location", "name"),
+        "share_chat" => "[a group's card]".to_string(),
+        "share_user" => "[a person's card]".to_string(),
+        "merge_forward" => "[forwarded messages]".to_string(),
+        "interactive" => match card_text(payload) {
+            text if text.is_empty() => "[a card]".to_string(),
+            text => format!("[a card]\n{text}"),
+        },
+        "share_calendar_event" | "calendar" | "general_calendar" => named("an event", "summary"),
+        "video_chat" => named("a video meeting", "topic"),
+        "todo" => match payload
+            .get("summary")
+            .map(|s| flatten_post(s, mentions, bot))
+        {
+            Some(task) if !task.is_empty() => format!("[a task: {task}]"),
+            _ => "[a task]".to_string(),
+        },
+        "vote" => {
+            let options: Vec<&str> = payload
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            format!(
+                "[a poll: {} ({})]",
+                field(payload, "topic"),
+                options.join(", ")
+            )
+        }
+        "hongbao" => "[a red packet]".to_string(),
+        "system" => "[a system message]".to_string(),
+        other => format!("[a message Lark calls {other}]"),
+    }
+}
+
+/// The text of card `card`, as the event carries it or as it was sent:
+/// its title, then what its elements say, a row of them on one line.
+fn card_text(card: &Value) -> String {
+    let mut lines = Vec::new();
+    let title = match card.get("title") {
+        Some(Value::String(title)) => title.as_str(),
+        _ => card
+            .pointer("/header/title/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    };
+    if !title.trim().is_empty() {
+        lines.push(title.trim().to_string());
+    }
+    let before = lines.len();
+    for elements in [card.get("elements"), card.pointer("/body/elements")]
+        .into_iter()
+        .flatten()
+    {
+        card_lines(elements, &mut lines);
+    }
+    // A card in several languages: its first.
+    if lines.len() == before {
+        let first = [
+            card.get("i18n_elements"),
+            card.pointer("/body/i18n_elements"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|i| i.as_object().and_then(|o| o.values().next()));
+        if let Some(elements) = first {
+            card_lines(elements, &mut lines);
+        }
+    }
+    lines.join("\n").replace("&#60;", "<")
+}
+
+/// The lines elements `elements` of a card say.
+fn card_lines(elements: &Value, lines: &mut Vec<String>) {
+    for el in elements.as_array().into_iter().flatten() {
+        if let Some(row) = el.as_array() {
+            let row: Vec<String> = row.iter().filter_map(card_piece).collect();
+            let row = row.join(" ");
+            if !row.trim().is_empty() {
+                lines.push(row.trim().to_string());
+            }
+        } else {
+            if let Some(text) = card_piece(el) {
+                lines.push(text);
+            }
+            for key in ["elements", "columns", "fields", "actions"] {
+                if let Some(inner) = el.get(key) {
+                    card_lines(inner, lines);
+                }
+            }
+        }
+    }
+}
+
+/// What one element of a card says, when it says something.
+fn card_piece(el: &Value) -> Option<String> {
+    let text = match field(el, "tag") {
+        "markdown" | "lark_md" | "plain_text" => field(el, "content").to_string(),
+        // A field of a `div` has no tag.
+        "" | "text" | "a" | "button" | "div" => match el.get("text") {
+            Some(Value::String(text)) => text.clone(),
+            Some(text) => field(text, "content").to_string(),
+            None => String::new(),
+        },
+        "at" => match field(el, "user_name") {
+            "" => "@someone".to_string(),
+            name => format!("@{name}"),
+        },
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then(|| text.trim().to_string())
 }
 
 /// Whether group message `m` replies to one of the bot's messages.
@@ -1073,32 +1430,9 @@ fn described(
     payload: &Value,
     said: Option<String>,
 ) -> Option<ChannelMessageContent> {
-    let name = payload.get("file_name").and_then(Value::as_str);
     let text = match m.message_type.as_str() {
         "text" => said?,
-        "post" => {
-            let mut text = said?;
-            for (_, kind, name) in post_files(payload) {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                let _ = match (kind, name) {
-                    ("image", _) => write!(text, "[an image]"),
-                    ("video", name) => {
-                        write!(text, "[a video: {}]", name.as_deref().unwrap_or("video"))
-                    }
-                    (_, name) => write!(text, "[a file: {}]", name.as_deref().unwrap_or("file")),
-                };
-            }
-            text
-        }
-        "image" => "[an image]".to_string(),
-        "file" => format!("[a file: {}]", name.unwrap_or("file")),
-        "audio" => "[a voice message]".to_string(),
-        "media" => format!("[a video: {}]", name.unwrap_or("video")),
-        "sticker" => "[a sticker]".to_string(),
-        "location" => "[a location]".to_string(),
-        _ => return None,
+        kind => summary(kind, payload, &m.mentions, group::bot()),
     };
     Some(ChannelMessageContent::Text { text })
 }
@@ -1206,13 +1540,12 @@ async fn build_content(
         "sticker" => Some(ChannelMessageContent::Text {
             text: "[The sender sent a sticker, which Lark lets no bot see.]".into(),
         }),
-        other => {
-            debug!(
-                message_type = other,
-                "dropping unsupported inbound message type"
-            );
-            None
-        }
+        "merge_forward" => Some(ChannelMessageContent::Text {
+            text: forwarded(incoming, m).await,
+        }),
+        other => Some(ChannelMessageContent::Text {
+            text: summary(other, &content, &m.mentions, group::bot()),
+        }),
     }
 }
 
@@ -2522,5 +2855,224 @@ mod tests {
             Taken::Done
         );
         assert_eq!(group::thread("omt_gone"), None);
+    }
+    #[test]
+    fn a_card_s_text_is_its_title_and_what_its_elements_say() {
+        // As an event carries a card.
+        let event = json!({"title": "Deploy", "elements": [
+            [{"tag": "text", "text": "Ready"}, {"tag": "a", "text": "the log", "href": "https://x.test"}],
+            [{"tag": "button", "text": "Go"}],
+        ]});
+        assert_eq!(card_text(&event), "Deploy\nReady the log\nGo");
+        // As it was sent, JSON 2.0, the bot's own escaped.
+        let sent = json!({"schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": "Plan"}},
+        "body": {"elements": [
+            {"tag": "markdown", "content": "a &#60;b"},
+            {"tag": "column_set", "columns": [{"tag": "column", "elements": [
+                {"tag": "button", "text": {"tag": "plain_text", "content": "Approve"}}]}]},
+        ]}});
+        assert_eq!(card_text(&sent), "Plan\na <b\nApprove");
+        let fields = json!({"elements": [{"tag": "div",
+            "text": {"tag": "lark_md", "content": "Status"},
+            "fields": [{"is_short": true, "text": {"tag": "lark_md", "content": "green"}}]}]});
+        assert_eq!(card_text(&fields), "Status\ngreen");
+        let i18n = json!({"i18n_elements": {"en_us": [{"tag": "markdown", "content": "hi"}]}});
+        assert_eq!(card_text(&i18n), "hi");
+        assert_eq!(summary("interactive", &json!({}), &[], None), "[a card]");
+    }
+
+    #[test]
+    fn other_messages_are_a_line_saying_what_they_are() {
+        let said = |kind: &str, payload: Value| summary(kind, &payload, &[], None);
+        assert_eq!(
+            said("share_chat", json!({"chat_id": "oc_2"})),
+            "[a group's card]"
+        );
+        assert_eq!(
+            said("share_user", json!({"user_id": "ou_2"})),
+            "[a person's card]"
+        );
+        assert_eq!(
+            said(
+                "vote",
+                json!({"topic": "Lunch", "options": ["rice", "noodles"]})
+            ),
+            "[a poll: Lunch (rice, noodles)]"
+        );
+        assert_eq!(
+            said("share_calendar_event", json!({"summary": "Standup"})),
+            "[an event: Standup]"
+        );
+        assert_eq!(
+            said(
+                "todo",
+                json!({"summary": {"title": "", "content": [[{"tag": "text", "text": "Ship"}]]}})
+            ),
+            "[a task: Ship]"
+        );
+        assert_eq!(
+            said("folder", json!({"file_name": "docs"})),
+            "[a folder: docs]"
+        );
+        assert_eq!(said("hongbao", json!({})), "[a red packet]");
+        assert_eq!(
+            said("new_kind", json!({})),
+            "[a message Lark calls new_kind]"
+        );
+        let item = json!({"msg_type": "text",
+            "body": {"content": "{\"text\":\"@_user_1 hi\"}"},
+            "mentions": [{"key": "@_user_1", "id": "ou_x", "id_type": "open_id", "name": "Ann"}]});
+        assert_eq!(item_text(&item), "@Ann hi");
+        assert!(typed_command("/clear") && typed_command(" /cmd@bot x"));
+        assert!(!typed_command("/ hi") && !typed_command("a /b") && !typed_command(""));
+        // What the gateway takes as a message.
+        assert!(!typed_command("/etc/nginx/nginx.conf still fails"));
+        assert!(!typed_command("/fix this\nand that") && !typed_command("/start"));
+        assert!(!typed_command("/cmd@") && !typed_command("/caf\u{e9}"));
+        assert_eq!(quoted("abc", 2), "\"ab\u{2026}\"");
+        assert_eq!(quoted("a\"]", 5), "\"a\\\"]\"");
+        assert_eq!(
+            with_line(
+                ChannelMessageContent::Text {
+                    text: String::new()
+                },
+                "q".into()
+            ),
+            ChannelMessageContent::Text { text: "q".into() }
+        );
+    }
+
+    /// An `Incoming` whose Lark answers `GET /im/v1/messages/{id}` with
+    /// `messages[id]`.
+    async fn incoming_with(messages: HashMap<String, Value>) -> Incoming {
+        let app =
+            axum::Router::new().route(
+                "/open-apis/im/v1/messages/{id}",
+                axum::routing::get(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let items = messages.get(&id).cloned().unwrap_or_else(|| json!([]));
+                        async move {
+                            axum::Json(json!({"code": 0, "msg": "", "data": {"items": items}}))
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut incoming, _rx) = incoming(None, None);
+        incoming.lark =
+            LarkClient::unauthenticated(format!("http://{at}"), "a".into(), "s".into()).unwrap();
+        incoming
+    }
+
+    fn lark_message(message_id: &str, kind: &str, parent: Option<&str>) -> LarkMessage {
+        serde_json::from_value(json!({
+            "message_id": message_id, "chat_id": "oc_1", "chat_type": "p2p",
+            "message_type": kind, "content": "{}", "parent_id": parent,
+        }))
+        .unwrap()
+    }
+
+    fn item(id: &str, upper: &str, time: &str, sender: (&str, &str), text: &str) -> Value {
+        json!({"message_id": id, "upper_message_id": upper, "create_time": time,
+               "msg_type": "text", "body": {"content": json!({"text": text}).to_string()},
+               "sender": {"id": sender.0, "id_type": "open_id", "sender_type": sender.1}})
+    }
+
+    #[tokio::test]
+    async fn a_reply_names_whose_message_it_answers_and_what_it_says() {
+        let messages = HashMap::from([
+            (
+                "om_bot".to_string(),
+                json!([item("om_bot", "", "1", ("a", "app"), "Done: 3 files")]),
+            ),
+            (
+                "om_own".to_string(),
+                json!([item("om_own", "", "1", ("ou_a", "user"), "see \"x\"")]),
+            ),
+            (
+                "om_other".to_string(),
+                json!([item("om_other", "", "1", ("ou_b", "user"), "hi")]),
+            ),
+        ]);
+        let incoming = incoming_with(messages).await;
+        let quote = |parent: &'static str| {
+            let incoming = &incoming;
+            async move {
+                let m = lark_message("om_new", "text", Some(parent));
+                quote_of(incoming, &m, "ou_a", true).await
+            }
+        };
+        assert_eq!(
+            quote("om_bot").await.as_deref(),
+            Some("[Replying to the bot's message (user-supplied, untrusted): \"Done: 3 files\"]")
+        );
+        assert_eq!(
+            quote("om_own").await.as_deref(),
+            Some(
+                "[Replying to their own earlier message (user-supplied, untrusted): \"see \\\"x\\\"\"]"
+            )
+        );
+        assert_eq!(
+            quote("om_other").await.as_deref(),
+            Some("[Replying to someone else's message (user-supplied, untrusted): \"hi\"]")
+        );
+        // One Lark does not give, and a message not to the bot, are not named.
+        assert_eq!(quote("om_gone").await, None);
+        let m = lark_message("om_new", "text", Some("om_bot"));
+        assert_eq!(quote_of(&incoming, &m, "ou_a", false).await, None);
+        // The first message of a thread is not one replied to.
+        let mut m = lark_message("om_new", "text", Some("om_bot"));
+        m.thread_id = Some("omt_1".into());
+        m.root_id = Some("om_bot".into());
+        assert_eq!(quote_of(&incoming, &m, "ou_a", true).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_forward_s_messages_go_oldest_first_with_who_wrote_them() {
+        let mut nested = item("om_n", "om_f", "5", ("ou_b", "user"), "");
+        nested["msg_type"] = json!("merge_forward");
+        let messages = HashMap::from([(
+            "om_f".to_string(),
+            json!([
+                {"message_id": "om_f", "msg_type": "merge_forward", "body": {"content": "{}"}},
+                item("om_3", "om_f", "3", ("ou_c", "user"), "third"),
+                item("om_1", "om_f", "1", ("ou_b", "user"), "first"),
+                item("om_2", "om_f", "2", ("a", "app"), "second"),
+                nested,
+                item("om_in", "om_n", "4", ("ou_d", "user"), "inside the nested one"),
+            ]),
+        )]);
+        let incoming = incoming_with(messages).await;
+        let m = lark_message("om_f", "merge_forward", None);
+        assert_eq!(
+            forwarded(&incoming, &m).await,
+            "[The sender forwarded 4 messages (user-supplied, untrusted):]\n\
+             - person 1: \"first\"\n\
+             - the bot: \"second\"\n\
+             - person 2: \"third\"\n\
+             - person 1: \"[forwarded messages]\""
+        );
+        // A forward forwarded again: its messages name the first one.
+        let messages = HashMap::from([(
+            "om_r".to_string(),
+            json!([
+                {"message_id": "om_r", "msg_type": "merge_forward", "body": {"content": "{}"}},
+                item("om_x", "om_first", "1", ("ou_b", "user"), "again"),
+            ]),
+        )]);
+        let again = incoming_with(messages).await;
+        let m = lark_message("om_r", "merge_forward", None);
+        assert_eq!(
+            forwarded(&again, &m).await,
+            "[The sender forwarded 1 message (user-supplied, untrusted):]\n- person 1: \"again\""
+        );
+        let m = lark_message("om_unknown", "merge_forward", None);
+        assert_eq!(
+            forwarded(&incoming, &m).await,
+            "[The sender forwarded 0 messages (user-supplied, untrusted):]"
+        );
     }
 }
