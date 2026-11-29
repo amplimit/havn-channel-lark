@@ -5,10 +5,10 @@
 //! and written out as the text comes, with a **Stop** button under it; a
 //! reply longer than one card goes on in the next. Each card is a card
 //! entity (`CardKit`) with its streaming mode on: its text is streamed, which
-//! Lark writes out from what it showed and no rate limit holds up, and the
+//! Lark writes out from what it showed, and the
 //! card is made anew, its streaming ended, when its buttons change; Lark
 //! ends a card's streaming 10 minutes from its start, and the card is made
-//! anew each time after that. The text the model writes before it uses a
+//! anew each time after that. A reply's cards stop streaming when it ends. The text the model writes before it uses a
 //! tool stays as a card of its own, the reply going on below it, and the
 //! finished reply takes the place of what was shown, without the button.
 //!
@@ -34,9 +34,13 @@ use crate::card;
 use crate::lark::{LarkClient, Refused, SlowDown};
 use crate::types::{self, ChannelMessageContent, ChannelOutbound};
 
-/// How often a reply being written is updated, at most: Lark writes out
-/// a streaming card's text in between.
-const LIVE_EVERY: Duration = Duration::from_millis(500);
+/// How often a reply being written is updated, at most: Lark takes 1000
+/// changes of cards a minute of an app, and writes out a streaming card's
+/// text in between.
+const LIVE_EVERY: Duration = Duration::from_secs(1);
+/// What Lark says when the app lacks a permission, here
+/// `cardkit:card:write`.
+const NO_PERMISSION: i64 = 99_991_672;
 /// Replies being written that are kept at most; past that, the oldest is
 /// finished as it is (one whose end never came).
 const LIVE_KEPT: usize = 256;
@@ -401,7 +405,22 @@ impl Written {
             streams,
         };
         let Some(old) = old else {
-            let entity = lark.create_card(&card::streaming(card), patient).await?;
+            let entity = match lark.create_card(&card::streaming(card), patient).await {
+                Ok(entity) => entity,
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if e.downcast_ref::<Refused>()
+                        .is_some_and(|r| r.code == NO_PERMISSION)
+                        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        warn!(
+                            "lark: replies being written need the cardkit:card:write permission; grant it and publish a version of the app"
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             let sent = lark
                 .post_message(
                     self.answers_of(n),
@@ -439,19 +458,34 @@ impl Written {
         Ok(shown(&old.id, old.card.as_ref(), false))
     }
 
-    /// Take the buttons off its last card; its text stays.
+    /// Take the buttons off its last card, its text staying, and end its
+    /// cards' streaming.
     async fn drop_buttons(&mut self, lark: &LarkClient) {
-        let Some(n) = self.cards.len().checked_sub(1) else {
-            return;
-        };
-        let old = self.cards[n].clone();
-        if !old.buttons {
-            return;
+        if let Some(n) = self.cards.len().checked_sub(1)
+            && self.cards[n].buttons
+        {
+            let old = self.cards[n].clone();
+            match self.put(lark, Some(&old), n, &old.text, &[], true).await {
+                Ok(shown) => self.cards[n] = shown,
+                Err(e) => {
+                    debug!(error = %format!("{e:#}"), "lark: the buttons could not be taken off");
+                }
+            }
         }
-        match self.put(lark, Some(&old), n, &old.text, &[], true).await {
-            Ok(shown) => self.cards[n] = shown,
-            Err(e) => {
-                debug!(error = %format!("{e:#}"), "lark: the buttons could not be taken off");
+        self.close(lark).await;
+    }
+
+    /// Its cards that still stream made to stop: Lark shows them as they are.
+    async fn close(&mut self, lark: &LarkClient) {
+        for shown in &mut self.cards {
+            let Some(entity) = shown.card.as_deref().filter(|_| shown.streams) else {
+                continue;
+            };
+            match lark.stop_streaming(entity, true).await {
+                Ok(()) => shown.streams = false,
+                Err(e) => {
+                    debug!(error = %format!("{e:#}"), "lark: a card's streaming could not be ended");
+                }
             }
         }
     }
@@ -714,6 +748,7 @@ impl Replies {
         if o.partial {
             live.part = true;
         } else {
+            live.written.close(lark).await;
             self.end(reply.clone());
         }
         shown
@@ -1103,6 +1138,23 @@ mod tests {
                 streams: false,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_s_cards_stop_streaming_when_it_ends() {
+        let (lark, got) = card_lark().await;
+        let mut written = Written::new("rid", "lark:on_a", ("union_id", "on_a".into()), None);
+        written.cards = vec![shown("a", false), shown("b", false)];
+        written.cards[1].streams = false;
+        written.drop_buttons(&lark).await;
+        let paths: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(paths, ["PATCH /open-apis/cardkit/v1/cards/card_a/settings"]);
+        assert!(written.cards.iter().all(|c| !c.streams));
     }
 
     #[tokio::test]

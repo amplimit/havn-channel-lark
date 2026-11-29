@@ -319,7 +319,8 @@ impl LarkClient {
 
     /// Element `element` of card entity `card_id` made to show `content`:
     /// while the card's streaming mode is on, Lark writes it out from what
-    /// it showed, and no rate limit holds it up.
+    /// it showed, and its limit of 10 changes a second of a card does not
+    /// hold it up.
     pub async fn stream_text(
         &self,
         card_id: &str,
@@ -916,6 +917,10 @@ pub fn spawn_token_refresher(client: Arc<LarkClient>, initial_expire_s: u64) {
 /// (HTTP 429, or one of its frequency-limit codes) and the message was sent
 /// again `tries` times so far: the seconds Lark asks for, else 1, 2, 4, ...;
 /// `None` when it did not say so, or after [`SLOW_DOWN_TRIES`].
+/// A card entity cannot change while a press of it is answered: to wait for, as for
+/// slowing down.
+const CARD_PRESSED: i64 = 200_810;
+
 fn slowed_down(
     status: reqwest::StatusCode,
     code: i64,
@@ -923,7 +928,10 @@ fn slowed_down(
     tries: u32,
 ) -> Option<Duration> {
     let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || matches!(code, FREQUENCY_LIMIT | MESSAGE_FREQUENCY_LIMIT);
+        || matches!(
+            code,
+            FREQUENCY_LIMIT | MESSAGE_FREQUENCY_LIMIT | CARD_PRESSED
+        );
     if !limited || tries >= SLOW_DOWN_TRIES {
         return None;
     }
@@ -1234,6 +1242,11 @@ mod tests {
         );
         // Not a limit, or tried enough.
         assert_eq!(slowed_down(ok, 0, None, 0), None);
+        // A card entity being pressed is waited for.
+        assert_eq!(
+            slowed_down(ok, CARD_PRESSED, None, 0),
+            Some(Duration::from_secs(1))
+        );
         let (a, b) = (message_uuid(), message_uuid());
         assert!(a != b && a.len() <= 50 && b.len() <= 50);
         assert_eq!(slowed_down(bad, 230_013, Some(1), 0), None);
