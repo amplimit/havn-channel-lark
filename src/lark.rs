@@ -41,6 +41,10 @@ const SLOW_DOWN_TRIES: u32 = 4;
 /// The longest wait for one try, whatever Lark asks: the chat waits, and
 /// no other.
 const SLOW_DOWN_FOR: Duration = Duration::from_secs(30);
+/// Times a patient call is made in all when it fails on the way (no
+/// answer, or HTTP 5xx), and the wait after the first.
+const FAILED_TRIES: u32 = 3;
+const FAILED_WAIT: Duration = Duration::from_millis(500);
 
 /// Lark answered a call and refused it: its code and message.
 #[derive(Debug)]
@@ -87,6 +91,25 @@ pub struct LarkClient {
     /// The live `tenant_access_token`. Read per request; replaced by the
     /// background refresher (and by a one-shot retry on a 401).
     token: RwLock<String>,
+}
+
+/// What went wrong when a call failed on the way: no answer, or an HTTP 5xx
+/// that is not a success.
+fn on_the_way(answer: &Result<(reqwest::StatusCode, Option<u64>, String)>) -> Option<String> {
+    match answer {
+        Err(e) => Some(format!("{e:#}")),
+        Ok((status, _, body)) => {
+            let code = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["code"].as_i64());
+            (status.is_server_error() && code != Some(0)).then(|| {
+                format!(
+                    "HTTP {status}: {}",
+                    body.chars().take(200).collect::<String>()
+                )
+            })
+        }
+    }
 }
 
 impl LarkClient {
@@ -252,12 +275,18 @@ impl LarkClient {
                     "msg_type": msg_type,
                     "content": content,
                     "reply_in_thread": to.0 == THREAD,
+                    "uuid": message_uuid(),
                 })),
             None => self
                 .http
                 .post(self.url("/open-apis/im/v1/messages"))
                 .query(&[("receive_id_type", to.0)])
-                .json(&json!({ "receive_id": to.1, "msg_type": msg_type, "content": content })),
+                .json(&json!({
+                    "receive_id": to.1,
+                    "msg_type": msg_type,
+                    "content": content,
+                    "uuid": message_uuid(),
+                })),
         };
         self.send_message_req(req, patient).await
     }
@@ -271,7 +300,7 @@ impl LarkClient {
             .http
             .patch(self.url_of(&["open-apis", "im", "v1", "messages", message_id]))
             .json(&json!({ "content": card }));
-        self.call(req, patient).await.map(|_| ())
+        self.call(req, patient, patient).await.map(|_| ())
     }
 
     /// Take down message `message_id`, which the bot sent.
@@ -279,7 +308,7 @@ impl LarkClient {
         let req = self
             .http
             .delete(self.url_of(&["open-apis", "im", "v1", "messages", message_id]));
-        self.call(req, true).await.map(|_| ())
+        self.call(req, true, false).await.map(|_| ())
     }
 
     /// A send or reply request, as [`Self::call`]: the message sent.
@@ -290,7 +319,7 @@ impl LarkClient {
             #[serde(default)]
             chat_id: String,
         }
-        let data = self.call(req, patient).await?;
+        let data = self.call(req, patient, patient).await?;
         let sent: SendData =
             serde_json::from_value(data).context("send response missing message_id")?;
         crate::group::note_ours(&sent.message_id);
@@ -304,8 +333,17 @@ impl LarkClient {
     /// when Lark says it expired; when Lark says to slow down
     /// ([`slowed_down`]), the call is made again after the wait it asks for,
     /// up to [`SLOW_DOWN_TRIES`] times, when `patient`, and else fails with
-    /// [`SlowDown`].
-    async fn call(&self, req: reqwest::RequestBuilder, patient: bool) -> Result<serde_json::Value> {
+    /// [`SlowDown`]. With `again`, a call that fails on the way (no answer,
+    /// or HTTP 5xx) is made again, up to [`FAILED_TRIES`] in all: a message
+    /// sent again carries the same `uuid`, which Lark sends once. A refusal
+    /// after a try made again is an error but not [`Refused`], unless the
+    /// message replied to is gone: the first try may have been sent.
+    async fn call(
+        &self,
+        req: reqwest::RequestBuilder,
+        patient: bool,
+        again: bool,
+    ) -> Result<serde_json::Value> {
         #[derive(Deserialize)]
         struct SendResp {
             code: i64,
@@ -316,22 +354,37 @@ impl LarkClient {
         }
         let mut refreshed = false;
         let mut slowed = 0u32;
+        let mut failed = 0u32;
         loop {
             let attempt = req
                 .try_clone()
                 .context("a send request that cannot be sent again")?;
-            let resp = attempt
-                .header("Authorization", self.bearer().await)
-                .send()
-                .await
-                .context("calling Lark's IM API")?;
-            let status = resp.status();
-            let reset = resp
-                .headers()
-                .get("x-ogw-ratelimit-reset")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            let body = resp.text().await.context("read send response")?;
+            let answer = async {
+                let resp = attempt
+                    .header("Authorization", self.bearer().await)
+                    .send()
+                    .await
+                    .context("calling Lark's IM API")?;
+                let status = resp.status();
+                let reset = resp
+                    .headers()
+                    .get("x-ogw-ratelimit-reset")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let body = resp.text().await.context("read send response")?;
+                anyhow::Ok((status, reset, body))
+            }
+            .await;
+            if again
+                && failed + 1 < FAILED_TRIES
+                && let Some(error) = on_the_way(&answer)
+            {
+                warn!(error, "a call of Lark failed on the way; making it again");
+                tokio::time::sleep(FAILED_WAIT * 2u32.pow(failed)).await;
+                failed += 1;
+                continue;
+            }
+            let (status, reset, body) = answer?;
             let parsed: SendResp = match serde_json::from_str(&body) {
                 Ok(p) => p,
                 // A 429 may come without Lark's body.
@@ -367,6 +420,16 @@ impl LarkClient {
                 tokio::time::sleep(wait).await;
                 slowed += 1;
                 continue;
+            }
+            // A try before may have been sent: a refusal now is not one
+            // its caller may send again in another form. A reply to a
+            // message that is gone was not, and goes to the chat.
+            if parsed.code != 0 && failed > 0 && !GONE.contains(&parsed.code) {
+                bail!(
+                    "Lark refused a call made again (code={} msg={}); the first may have been sent",
+                    parsed.code,
+                    parsed.msg
+                );
             }
             if parsed.code != 0 {
                 return Err(Refused {
@@ -420,7 +483,7 @@ impl LarkClient {
         let req = self
             .http
             .get(self.url_of(&["open-apis", "im", "v1", "chats", chat_id]));
-        let data = self.call(req, true).await?;
+        let data = self.call(req, true, false).await?;
         Ok(data
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -442,7 +505,7 @@ impl LarkClient {
                 .http
                 .get(self.url_of(&["open-apis", "im", "v1", "chats", chat_id, "members"]))
                 .query(&query);
-            let data = self.call(req, true).await?;
+            let data = self.call(req, true, false).await?;
             for item in data
                 .get("items")
                 .and_then(serde_json::Value::as_array)
@@ -476,7 +539,7 @@ impl LarkClient {
         let req = self
             .http
             .get(self.url_of(&["open-apis", "im", "v1", "messages", message_id]));
-        let data = self.call(req, true).await?;
+        let data = self.call(req, true, false).await?;
         let sender = data
             .get("items")
             .and_then(|i| i.get(0))
@@ -497,7 +560,7 @@ impl LarkClient {
     /// which needs none).
     pub async fn granted_scopes(&self) -> Result<Vec<String>> {
         let req = self.http.get(self.url("/open-apis/application/v6/scopes"));
-        let data = self.call(req, true).await?;
+        let data = self.call(req, true, false).await?;
         Ok(data
             .get("scopes")
             .and_then(serde_json::Value::as_array)
@@ -779,8 +842,19 @@ pub const THREAD: &str = "thread";
 const THREAD_GONE: &str = "(The thread this answers is gone, so the reply is here.)";
 
 /// Lark's codes for a reply to a message that is gone: recalled, its thread
-/// gone, or about to delete itself (im-v1/message/reply).
-const GONE: [i64; 3] = [230_011, 230_019, 230_111];
+/// gone, about to delete itself (im-v1/message/reply), or not found.
+const GONE: [i64; 4] = [230_011, 230_019, 230_111, 231_003];
+
+/// A `uuid` for a message sent, unique to it, at most Lark's 50 characters:
+/// a message sent again with it is sent once (within an hour).
+fn message_uuid() -> String {
+    static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("havn-{at:x}-{n:x}")
+}
 
 /// Whether Lark refused a reply because the message it answers is gone.
 fn gone(e: &anyhow::Error) -> bool {
@@ -941,6 +1015,57 @@ pub struct LarkMessage {
 mod tests {
     use super::*;
 
+    /// A send Lark fails with HTTP 502 is made again, with the same `uuid`;
+    /// the `uuid`s Lark got, and whether the send went.
+    async fn sent_after(failures: usize) -> (Vec<String>, bool) {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        type Got = Arc<std::sync::Mutex<Vec<String>>>;
+        let got: Got = Arc::default();
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/im/v1/messages",
+                axum::routing::post(
+                    move |axum::extract::State(got): axum::extract::State<Got>,
+                          axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        let n = {
+                            let mut got = got.lock().unwrap();
+                            got.push(body["uuid"].as_str().unwrap_or_default().to_string());
+                            got.len()
+                        };
+                        if n <= failures {
+                            return (StatusCode::BAD_GATEWAY, "bad gateway").into_response();
+                        }
+                        axum::Json(json!({"code": 0, "msg": "", "data": {"message_id": "om_sent"}}))
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(got.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let lark =
+            LarkClient::unauthenticated(format!("http://{at}"), "a".into(), "s".into()).unwrap();
+        let sent = lark
+            .post_message(None, ("chat_id", "oc_1"), "text", r#"{"text":"hi"}"#, true)
+            .await;
+        let got = got.lock().unwrap().clone();
+        (got, sent.is_ok_and(|s| s.message_id == "om_sent"))
+    }
+
+    #[tokio::test]
+    async fn a_send_that_fails_on_the_way_is_made_again_with_its_uuid() {
+        let (got, sent) = sent_after(2).await;
+        assert!(sent);
+        assert_eq!(got.len(), 3);
+        assert!(!got[0].is_empty() && got.iter().all(|u| *u == got[0]));
+        // Three in all.
+        let (got, sent) = sent_after(3).await;
+        assert!(!sent);
+        assert_eq!(got.len(), 3);
+    }
+
     #[test]
     fn the_ids_in_a_path_are_percent_encoded() {
         let lark =
@@ -1002,6 +1127,8 @@ mod tests {
         );
         // Not a limit, or tried enough.
         assert_eq!(slowed_down(ok, 0, None, 0), None);
+        let (a, b) = (message_uuid(), message_uuid());
+        assert!(a != b && a.len() <= 50 && b.len() <= 50);
         assert_eq!(slowed_down(bad, 230_013, Some(1), 0), None);
         assert_eq!(
             slowed_down(many, FREQUENCY_LIMIT, Some(1), SLOW_DOWN_TRIES),

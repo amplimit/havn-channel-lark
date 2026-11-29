@@ -162,6 +162,9 @@ pub enum Taken {
     Unreadable,
     /// A press on a card, answered with this.
     Answer(Value),
+    /// Not taken now: its chat has as many waiting as it may. Lark is
+    /// answered that it was not, and sends it again.
+    Busy,
 }
 
 /// Keys remembered up to [`SEEN_KEPT`] each, the oldest let go first.
@@ -192,6 +195,13 @@ impl Bounded {
         }
         true
     }
+
+    /// Let `key` go, for it to be taken again.
+    fn forget(&mut self, key: &str) {
+        if self.keys.remove(key) {
+            self.order.retain(|k| k != key);
+        }
+    }
 }
 
 impl Seen {
@@ -203,6 +213,15 @@ impl Seen {
     /// Whether the message `message_id` is new.
     pub fn first_message(&mut self, message_id: &str) -> bool {
         self.messages.first(message_id)
+    }
+
+    /// Let event `event_id` and message `message_id` go, when they were not
+    /// taken after all: Lark's next sending of them is taken.
+    fn forget(&mut self, event_id: &str, message_id: Option<&str>) {
+        self.events.forget(event_id);
+        if let Some(message_id) = message_id {
+            self.messages.forget(message_id);
+        }
     }
 }
 
@@ -271,8 +290,11 @@ impl Incoming {
                 return Taken::Answer(self.press(env.event, without_secrets(payload)));
             }
             "application.bot.menu_v6" => {
-                self.menu(env.event, without_secrets(payload), &env.header.event_id);
-                return Taken::Done;
+                if self.menu(env.event, without_secrets(payload), &env.header.event_id) {
+                    return Taken::Done;
+                }
+                self.seen().forget(&env.header.event_id, None);
+                return Taken::Busy;
             }
             other => {
                 debug!(event_type = %other, "lark: ignoring an event of another kind");
@@ -323,11 +345,15 @@ impl Incoming {
             ids.push(sender);
             self.people().note(&ids, &chat);
         }
-        let _ = self.to_chat(
+        let message_id = ev.message.message_id.clone();
+        if self.to_chat(
             chat,
             Arrival::Message(Box::new(ev), without_secrets(payload)),
-        );
-        Taken::Done
+        ) {
+            return Taken::Done;
+        }
+        self.seen().forget(&env.header.event_id, Some(&message_id));
+        Taken::Busy
     }
 
     /// The bot was added to a group (`added`), or removed from one, or the
@@ -364,16 +390,26 @@ impl Incoming {
             .chats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = chats.entry(chat.clone()).or_insert_with(|| {
+        let start = |chats: &mut HashMap<String, mpsc::Sender<Arrival>>| {
             let (tx, rx) = mpsc::channel(CHAT_WAITING);
             tokio::spawn(chat_worker(self.clone(), chat.clone(), rx));
-            tx
-        });
-        if tx.try_send(arrival).is_err() {
-            warn!(chat = %chat, "lark: a chat has as many messages waiting as it may; dropping one");
-            return false;
+            chats.insert(chat.clone(), tx);
+        };
+        if !chats.contains_key(&chat) {
+            start(&mut chats);
         }
-        true
+        let arrival = match chats[&chat].try_send(arrival) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(chat = %chat, "lark: a chat has as many messages waiting as it may; Lark is to send this one again");
+                return false;
+            }
+            // Its worker is gone without saying so: start another.
+            Err(mpsc::error::TrySendError::Closed(arrival)) => arrival,
+        };
+        warn!(chat = %chat, "lark: a chat's worker had ended; starting another");
+        start(&mut chats);
+        chats[&chat].try_send(arrival).is_ok()
     }
 }
 
@@ -490,6 +526,7 @@ async fn handle(
         Taken::Answer(answer) => axum::Json(answer).into_response(),
         Taken::Refused => StatusCode::UNAUTHORIZED.into_response(),
         Taken::Unreadable => StatusCode::BAD_REQUEST.into_response(),
+        Taken::Busy => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -702,18 +739,19 @@ impl Incoming {
 
     /// An item of the bot's menu (`application.bot.menu_v6`), set up on the
     /// Developer Console with a command's name as its event key: the command
-    /// goes on as the person typed it.
-    fn menu(&self, event: Value, raw: Value, event_id: &str) {
+    /// goes on as the person typed it. Whether it was taken, which it is not
+    /// when its chat has as many waiting as it may.
+    fn menu(&self, event: Value, raw: Value, event_id: &str) -> bool {
         let ev: MenuEvent = match serde_json::from_value(event) {
             Ok(ev) => ev,
             Err(e) => {
                 warn!(error = %e, "lark: malformed application.bot.menu_v6");
-                return;
+                return true;
             }
         };
         let key = ev.event_key.trim();
         if key.is_empty() {
-            return;
+            return true;
         }
         let text = if key.starts_with('/') {
             key.to_string()
@@ -727,7 +765,7 @@ impl Incoming {
         // names no chat for a menu item, so when none of their messages
         // showed it yet, the menu's items wait in a line of their own.
         let chat = self.people().chat_of(&ids).unwrap_or(sender);
-        let _ = self.to_chat(
+        self.to_chat(
             chat,
             Arrival::Said {
                 ids: ev.operator.operator_id,
@@ -737,7 +775,7 @@ impl Incoming {
                 react_on: None,
                 place: None,
             },
-        );
+        )
     }
 }
 
@@ -1016,13 +1054,9 @@ fn mentions_everyone(m: &crate::lark::LarkMessage, payload: &Value) -> bool {
             .get("text")
             .and_then(Value::as_str)
             .is_some_and(|t| t.contains("@_all")),
-        "post" => payload
-            .as_object()
+        "post" => post_body(payload)
             .into_iter()
-            .flat_map(|langs| langs.values())
-            .filter_map(|lang| lang.get("content").and_then(Value::as_array))
-            .flatten()
-            .filter_map(Value::as_array)
+            .flat_map(post_lines)
             .flatten()
             .any(|el| {
                 el.get("tag").and_then(Value::as_str) == Some("at")
@@ -1041,7 +1075,23 @@ fn described(
 ) -> Option<ChannelMessageContent> {
     let name = payload.get("file_name").and_then(Value::as_str);
     let text = match m.message_type.as_str() {
-        "text" | "post" => said?,
+        "text" => said?,
+        "post" => {
+            let mut text = said?;
+            for (_, kind, name) in post_files(payload) {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                let _ = match (kind, name) {
+                    ("image", _) => write!(text, "[an image]"),
+                    ("video", name) => {
+                        write!(text, "[a video: {}]", name.as_deref().unwrap_or("video"))
+                    }
+                    (_, name) => write!(text, "[a file: {}]", name.as_deref().unwrap_or("file")),
+                };
+            }
+            text
+        }
         "image" => "[an image]".to_string(),
         "file" => format!("[a file: {}]", name.unwrap_or("file")),
         "audio" => "[a voice message]".to_string(),
@@ -1077,7 +1127,41 @@ async fn build_content(
 ) -> Option<ChannelMessageContent> {
     let key = |name: &str| content.get(name).and_then(Value::as_str).map(String::from);
     match m.message_type.as_str() {
-        "text" | "post" => Some(ChannelMessageContent::Text { text: said? }),
+        "text" => Some(ChannelMessageContent::Text { text: said? }),
+        "post" => {
+            let mut text = said?;
+            let files = post_files(&content);
+            let left = files.len().saturating_sub(POST_FILES);
+            for (key, kind, name) in files.into_iter().take(POST_FILES) {
+                let name = name.unwrap_or_else(|| {
+                    match kind {
+                        "image" => "image",
+                        "video" => "video.mp4",
+                        _ => "file",
+                    }
+                    .to_string()
+                });
+                let received = receive(incoming, m, &key, kind, sender, Some(&name)).await;
+                let name = received.as_ref().map_or(name, |a| a.name.clone());
+                if let ChannelMessageContent::Text { text: line } =
+                    file_message(received, None, &name, attachments)
+                    && !line.is_empty()
+                {
+                    text.push_str("\n\n");
+                    text.push_str(&line);
+                }
+            }
+            if left > 0 {
+                let _ = write!(
+                    text,
+                    "\n\n[The sender sent {left} more {} with this message, not received: at most {POST_FILES} are taken from one message.]",
+                    if left == 1 { "file" } else { "files" }
+                );
+            }
+            Some(ChannelMessageContent::Text {
+                text: text.trim().to_string(),
+            })
+        }
         "location" => {
             let lat = content.get("latitude").and_then(parse_coord)?;
             let lon = content.get("longitude").and_then(parse_coord)?;
@@ -1443,34 +1527,151 @@ impl Working {
     }
 }
 
-/// Extract plain text from a Lark `post` (rich text) content object, its
-/// mentions as [`group::written`] writes them.
-fn flatten_post(content: &Value, mentions: &[Mention], bot: Option<&str>) -> String {
-    // Shape: { "<lang>": { "title": "...", "content": [[ {tag,text/...}, ... ], ...] } }
-    let mut out = String::new();
-    // First language block only.
-    if let Some(lang) = content.as_object().and_then(|o| o.values().next()) {
-        if let Some(title) = lang.get("title").and_then(Value::as_str)
-            && !title.is_empty()
-        {
-            out.push_str(title);
-            out.push('\n');
+/// The `{title, content, files}` of a Lark `post` (rich text): the content
+/// itself in a message Lark delivers, or under a language (`{"zh_cn": ...}`,
+/// or inside `post`), as a post is written to be sent.
+fn post_body(content: &Value) -> Option<&Value> {
+    let body = |v: &Value| v.get("content").is_some_and(Value::is_array);
+    if body(content) {
+        return Some(content);
+    }
+    let langs = content
+        .get("post")
+        .filter(|p| p.is_object())
+        .unwrap_or(content);
+    if body(langs) {
+        return Some(langs);
+    }
+    let langs = langs.as_object()?;
+    ["zh_cn", "en_us", "ja_jp"]
+        .iter()
+        .filter_map(|l| langs.get(*l))
+        .chain(langs.values())
+        .find(|v| body(v))
+}
+
+/// The lines of rich text `body`, each a list of its elements.
+fn post_lines(body: &Value) -> impl Iterator<Item = &Vec<Value>> {
+    body.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+}
+
+/// The most files of one rich text message passed on.
+const POST_FILES: usize = 10;
+
+/// The images, videos and files of rich text `content`: each one's key,
+/// kind (as [`receive`] takes it) and name.
+fn post_files(content: &Value) -> Vec<(String, &'static str, Option<String>)> {
+    let Some(body) = post_body(content) else {
+        return Vec::new();
+    };
+    let text = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let mut files: Vec<(String, &'static str, Option<String>)> = Vec::new();
+    let inline = post_lines(body).flatten().filter_map(|el| {
+        match el.get("tag").and_then(Value::as_str)? {
+            "img" => Some((text(el, "image_key")?, "image", None)),
+            "media" => Some((text(el, "file_key")?, "video", text(el, "file_name"))),
+            _ => None,
         }
-        if let Some(lines) = lang.get("content").and_then(Value::as_array) {
-            for line in lines {
-                if let Some(elems) = line.as_array() {
-                    for el in elems {
-                        // `text`/`a` carry their text in `text`; an `at`
-                        // names who it mentions by the key of its mention.
-                        if el.get("tag").and_then(Value::as_str) == Some("at") {
-                            out.push_str(&post_mention(el, mentions, bot));
-                        } else if let Some(t) = el.get("text").and_then(Value::as_str) {
-                            out.push_str(t);
+    });
+    let attached = body
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.get("is_folder").and_then(Value::as_bool) != Some(true))
+        .filter_map(|f| Some((text(f, "file_key")?, "file", text(f, "file_name"))));
+    for file in inline.chain(attached) {
+        if !files.iter().any(|(key, ..)| *key == file.0) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// Field `k` of rich text element `el`, a string; empty when it has none.
+fn field<'a>(el: &'a Value, k: &str) -> &'a str {
+    el.get(k).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The text of a Lark `post` (rich text) content object as Markdown, its
+/// mentions as [`group::written`] writes them; its images and files are not
+/// in it ([`post_files`]).
+fn flatten_post(content: &Value, mentions: &[Mention], bot: Option<&str>) -> String {
+    let Some(body) = post_body(content) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let title = field(body, "title");
+    if !title.is_empty() {
+        out.push_str(title);
+        out.push('\n');
+    }
+    for line in post_lines(body) {
+        let start = out.len();
+        for el in line {
+            match field(el, "tag") {
+                "at" => out.push_str(&post_mention(el, mentions, bot)),
+                "a" => {
+                    let (text, href) = (field(el, "text"), field(el, "href"));
+                    if href.is_empty() || text == href {
+                        out.push_str(if text.is_empty() { href } else { text });
+                    } else if text.is_empty() {
+                        out.push_str(href);
+                    } else {
+                        let text = text
+                            .replace('\\', "\\\\")
+                            .replace('[', "\\[")
+                            .replace(']', "\\]");
+                        let href = href.replace('\\', "%5C");
+                        if href.contains([' ', '(', ')', '<', '>']) {
+                            let _ = write!(out, "[{text}](<{}>)", href.replace(['<', '>'], ""));
+                        } else {
+                            let _ = write!(out, "[{text}]({href})");
                         }
                     }
                 }
-                out.push('\n');
+                "emotion" => {
+                    let emoji = field(el, "emoji_type");
+                    if !emoji.is_empty() {
+                        let _ = write!(out, ":{emoji}:");
+                    }
+                }
+                "code_block" => {
+                    let code = field(el, "text");
+                    let language = field(el, "language").to_ascii_lowercase();
+                    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                    let fence = "`".repeat((longest + 1).max(3));
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    let _ = writeln!(out, "{fence}{language}\n{}\n{fence}", code.trim_end());
+                }
+                // After a blank line: right under a line, Markdown reads it
+                // as a heading.
+                "hr" => {
+                    while !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push('\n');
+                    }
+                    out.push_str("---\n");
+                }
+                "br" => out.push('\n'),
+                "img" | "media" => {}
+                _ => out.push_str(field(el, "text")),
             }
+        }
+        // A line that wrote nothing is a blank line.
+        if out.len() == start || !out.ends_with('\n') {
+            out.push('\n');
         }
     }
     out.trim().to_string()
@@ -1513,19 +1714,90 @@ mod tests {
 
     #[test]
     fn flatten_post_extracts_text() {
+        // As Lark delivers a rich text message.
+        let v: Value = serde_json::from_str(
+            r#"{"title":"Hi","content":[[{"tag":"text","text":"hello "},{"tag":"text","text":"world"}]]}"#,
+        )
+        .unwrap();
+        assert_eq!(flatten_post(&v, &[], None), "Hi\nhello world");
+        // As one is written to be sent: under a language.
         let v: Value = serde_json::from_str(
             r#"{"en_us":{"title":"Hi","content":[[{"tag":"text","text":"hello "},{"tag":"text","text":"world"}]]}}"#,
         )
         .unwrap();
         assert_eq!(flatten_post(&v, &[], None), "Hi\nhello world");
+        let v = json!({"post": {"zh_cn": {"title": "", "content": [[{"tag": "text", "text": "你好"}]]}}});
+        assert_eq!(flatten_post(&v, &[], None), "你好");
+        assert_eq!(flatten_post(&json!({"text": "x"}), &[], None), "");
+    }
+
+    #[test]
+    fn flatten_post_keeps_links_code_and_rules() {
+        let v = json!({"title": "", "content": [
+            [{"tag": "text", "text": "see "}, {"tag": "a", "text": "the docs", "href": "https://x.test/d"},
+             {"tag": "text", "text": " "}, {"tag": "emotion", "emoji_type": "THUMBSUP"}],
+            [],
+            [{"tag": "text", "text": ""}],
+            [{"tag": "text", "text": "above"}, {"tag": "hr"}],
+            [{"tag": "code_block", "language": "PYTHON", "text": "print(1)\n"}],
+            [{"tag": "img", "image_key": "img_1"}, {"tag": "text", "text": "done"}]
+        ]});
+        assert_eq!(
+            flatten_post(&v, &[], None),
+            "see [the docs](https://x.test/d) :THUMBSUP:\n\n\nabove\n\n---\n```python\nprint(1)\n```\ndone"
+        );
+        let v =
+            json!({"content": [[{"tag": "a", "text": "a [b]", "href": "https://x.test/a (1)"}]]});
+        assert_eq!(
+            flatten_post(&v, &[], None),
+            "[a \\[b\\]](<https://x.test/a (1)>)"
+        );
+        let v = json!({"content": [[{"tag": "a", "text": "a\\", "href": "https://x.test/a"}]]});
+        assert_eq!(flatten_post(&v, &[], None), "[a\\\\](https://x.test/a)");
+        let v = json!({"content": [[{"tag": "a", "text": "a", "href": "https://x.test/a\\"}]]});
+        assert_eq!(flatten_post(&v, &[], None), "[a](https://x.test/a%5C)");
+        let v = json!({"content": [[{"tag": "code_block", "text": "a ``` b"}]]});
+        assert_eq!(flatten_post(&v, &[], None), "````\na ``` b\n````");
+    }
+
+    #[test]
+    fn a_post_s_files_are_found() {
+        let v = json!({"title": "", "content": [
+            [{"tag": "img", "image_key": "img_1"}, {"tag": "text", "text": "what is wrong here?"}],
+            [{"tag": "media", "file_key": "file_v", "image_key": "img_cover", "file_name": "clip.mp4"}],
+            [{"tag": "img", "image_key": "img_1"}]
+        ], "files": [
+            {"file_key": "file_d", "file_name": "notes.pdf"},
+            {"file_key": "file_f", "file_name": "folder", "is_folder": true}
+        ]});
+        assert_eq!(
+            post_files(&v),
+            vec![
+                ("img_1".to_string(), "image", None),
+                ("file_v".to_string(), "video", Some("clip.mp4".to_string())),
+                ("file_d".to_string(), "file", Some("notes.pdf".to_string())),
+            ]
+        );
+        let m: crate::lark::LarkMessage = serde_json::from_value(json!({
+            "message_id": "om_1", "chat_id": "oc_1", "chat_type": "group",
+            "message_type": "post", "content": v.to_string()
+        }))
+        .unwrap();
+        assert_eq!(
+            described(&m, &v, Some("what is wrong here?".into())),
+            Some(ChannelMessageContent::Text {
+                text: "what is wrong here? [an image] [a video: clip.mp4] [a file: notes.pdf]"
+                    .into()
+            })
+        );
     }
 
     #[test]
     fn flatten_post_includes_mentions() {
         let v: Value = serde_json::from_str(
-            r#"{"en_us":{"content":[[{"tag":"at","user_id":"@_user_1","user_name":"Acme"},
+            r#"{"title":"","content":[[{"tag":"at","user_id":"@_user_1","user_name":"Acme"},
                 {"tag":"text","text":" ask "},{"tag":"at","user_id":"@_user_2","user_name":"@alice"},
-                {"tag":"text","text":" and "},{"tag":"at","user_id":"all","user_name":"Everyone"}]]}}"#,
+                {"tag":"text","text":" and "},{"tag":"at","user_id":"all","user_name":"Everyone"}]]}"#,
         )
         .unwrap();
         let mentions: Vec<Mention> = serde_json::from_value(json!([
@@ -1636,6 +1908,10 @@ mod tests {
         // The oldest was let go.
         assert!(seen.first_event("e1"));
         assert!(!seen.first_event(&format!("x{}", SEEN_KEPT - 1)));
+        // One not taken after all is taken again.
+        seen.forget("e1", Some("om_1"));
+        assert!(seen.first_event("e1") && seen.first_message("om_1"));
+        assert_eq!(seen.events.keys.len(), seen.events.order.len());
     }
 
     #[test]
@@ -1733,6 +2009,21 @@ mod tests {
         assert_eq!(raw["header"]["event_id"], "e1");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(rx.try_recv().is_err(), "no third inbound");
+    }
+
+    #[tokio::test]
+    async fn a_message_its_chat_has_no_room_for_is_taken_when_sent_again() {
+        let (incoming, _rx) = incoming(None, None);
+        let (tx, mut waiting) = mpsc::channel(1);
+        incoming.chats.lock().unwrap().insert("oc_1".into(), tx);
+        assert_eq!(incoming.take(message_event("e1", "om_1", "")), Taken::Done);
+        assert_eq!(incoming.take(message_event("e2", "om_2", "")), Taken::Busy);
+        // Lark is told so, and sends it again once there is room.
+        assert!(waiting.recv().await.is_some());
+        assert_eq!(incoming.take(message_event("e2", "om_2", "")), Taken::Done);
+        assert_eq!(incoming.take(message_event("e2", "om_2", "")), Taken::Done);
+        assert!(waiting.recv().await.is_some());
+        assert!(waiting.try_recv().is_err(), "taken once");
     }
 
     fn press_event(event_id: &str, open_id: &str, value: Value, form: Value) -> Value {
@@ -1981,8 +2272,12 @@ mod tests {
         assert!(mentions_everyone(&message("text", text.clone()), &text));
         let text = json!({"text": "lunch"});
         assert!(!mentions_everyone(&message("text", text.clone()), &text));
+        let post = json!({"title": "", "content": [[{"tag": "at", "user_id": "all"}]]});
+        assert!(mentions_everyone(&message("post", post.clone()), &post));
         let post = json!({"zh_cn": {"content": [[{"tag": "at", "user_id": "all"}]]}});
         assert!(mentions_everyone(&message("post", post.clone()), &post));
+        let post = json!({"title": "", "content": [[{"tag": "at", "user_id": "@_user_1"}]]});
+        assert!(!mentions_everyone(&message("post", post.clone()), &post));
     }
 
     #[test]
