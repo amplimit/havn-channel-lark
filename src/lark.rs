@@ -93,6 +93,25 @@ pub struct LarkClient {
     token: RwLock<String>,
 }
 
+/// What went wrong when a call failed on the way: no answer, or an HTTP 5xx
+/// that is not a success.
+fn on_the_way(answer: &Result<(reqwest::StatusCode, Option<u64>, String)>) -> Option<String> {
+    match answer {
+        Err(e) => Some(format!("{e:#}")),
+        Ok((status, _, body)) => {
+            let code = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["code"].as_i64());
+            (status.is_server_error() && code != Some(0)).then(|| {
+                format!(
+                    "HTTP {status}: {}",
+                    body.chars().take(200).collect::<String>()
+                )
+            })
+        }
+    }
+}
+
 impl LarkClient {
     /// Build the client and fetch an initial token, so the daemon starts
     /// authenticated (and fails fast if the credentials are wrong). Returns
@@ -316,8 +335,9 @@ impl LarkClient {
     /// up to [`SLOW_DOWN_TRIES`] times, when `patient`, and else fails with
     /// [`SlowDown`]. With `again`, a call that fails on the way (no answer,
     /// or HTTP 5xx) is made again, up to [`FAILED_TRIES`] in all: a message
-    /// sent again carries the same `uuid`, which Lark sends once. The last
-    /// try's answer is taken as any other.
+    /// sent again carries the same `uuid`, which Lark sends once. A refusal
+    /// after a try made again is an error but not [`Refused`]: the first try
+    /// may have been sent.
     async fn call(
         &self,
         req: reqwest::RequestBuilder,
@@ -355,24 +375,10 @@ impl LarkClient {
                 anyhow::Ok((status, reset, body))
             }
             .await;
-            // On the way: no answer, or an HTTP 5xx that is not a success.
-            let on_the_way = match &answer {
-                Err(_) => true,
-                Ok((status, _, body)) => {
-                    status.is_server_error()
-                        && serde_json::from_str::<SendResp>(body).map_or(true, |p| p.code != 0)
-                }
-            };
-            if again && on_the_way && failed + 1 < FAILED_TRIES {
-                let error = match &answer {
-                    Err(e) => format!("{e:#}"),
-                    Ok((status, _, body)) => {
-                        format!(
-                            "HTTP {status}: {}",
-                            body.chars().take(200).collect::<String>()
-                        )
-                    }
-                };
+            if again
+                && failed + 1 < FAILED_TRIES
+                && let Some(error) = on_the_way(&answer)
+            {
                 warn!(error, "a call of Lark failed on the way; making it again");
                 tokio::time::sleep(FAILED_WAIT * 2u32.pow(failed)).await;
                 failed += 1;
@@ -414,6 +420,15 @@ impl LarkClient {
                 tokio::time::sleep(wait).await;
                 slowed += 1;
                 continue;
+            }
+            // A try before may have been sent: a refusal now is not one
+            // its caller may send again in another form.
+            if parsed.code != 0 && failed > 0 {
+                bail!(
+                    "Lark refused a call made again (code={} msg={}); the first may have been sent",
+                    parsed.code,
+                    parsed.msg
+                );
             }
             if parsed.code != 0 {
                 return Err(Refused {

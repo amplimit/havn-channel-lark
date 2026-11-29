@@ -390,16 +390,26 @@ impl Incoming {
             .chats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = chats.entry(chat.clone()).or_insert_with(|| {
+        let start = |chats: &mut HashMap<String, mpsc::Sender<Arrival>>| {
             let (tx, rx) = mpsc::channel(CHAT_WAITING);
             tokio::spawn(chat_worker(self.clone(), chat.clone(), rx));
-            tx
-        });
-        if tx.try_send(arrival).is_err() {
-            warn!(chat = %chat, "lark: a chat has as many messages waiting as it may; Lark is to send this one again");
-            return false;
+            chats.insert(chat.clone(), tx);
+        };
+        if !chats.contains_key(&chat) {
+            start(&mut chats);
         }
-        true
+        let arrival = match chats[&chat].try_send(arrival) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(chat = %chat, "lark: a chat has as many messages waiting as it may; Lark is to send this one again");
+                return false;
+            }
+            // Its worker is gone without saying so: start another.
+            Err(mpsc::error::TrySendError::Closed(arrival)) => arrival,
+        };
+        warn!(chat = %chat, "lark: a chat's worker had ended; starting another");
+        start(&mut chats);
+        chats[&chat].try_send(arrival).is_ok()
     }
 }
 
@@ -1618,7 +1628,10 @@ fn flatten_post(content: &Value, mentions: &[Mention], bot: Option<&str>) -> Str
                     } else if text.is_empty() {
                         out.push_str(href);
                     } else {
-                        let text = text.replace('[', "\\[").replace(']', "\\]");
+                        let text = text
+                            .replace('\\', "\\\\")
+                            .replace('[', "\\[")
+                            .replace(']', "\\]");
                         if href.contains([' ', '(', ')', '<', '>']) {
                             let _ = write!(out, "[{text}](<{}>)", href.replace(['<', '>'], ""));
                         } else {
@@ -1738,6 +1751,8 @@ mod tests {
             flatten_post(&v, &[], None),
             "[a \\[b\\]](<https://x.test/a (1)>)"
         );
+        let v = json!({"content": [[{"tag": "a", "text": "a\\", "href": "https://x.test/a"}]]});
+        assert_eq!(flatten_post(&v, &[], None), "[a\\\\](https://x.test/a)");
         let v = json!({"content": [[{"tag": "code_block", "text": "a ``` b"}]]});
         assert_eq!(flatten_post(&v, &[], None), "````\na ``` b\n````");
     }
