@@ -48,6 +48,8 @@ const RECONNECT_NONCE: Duration = Duration::from_secs(30);
 const PONG_GRACE: Duration = Duration::from_secs(5);
 /// A write that takes longer ends the connection.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the WebSocket handshake may take, as long as the Go SDK's.
+const HANDSHAKE_FOR: Duration = Duration::from_secs(45);
 /// The parts of an event cut in parts wait this long for the rest.
 const PARTS_WAIT: Duration = Duration::from_secs(5);
 /// Events waiting for their parts at most; past that, the oldest go.
@@ -312,7 +314,7 @@ async fn connect(
     if body.code != 0 {
         return Err(Refused(format!(
             "Lark refused the long connection: code={} msg={} (check the app id and secret, and \
-             that the app receives events through the long connection on the Developer Console)",
+             that the app is a custom app of the tenant)",
             body.code, body.msg
         ))
         .into());
@@ -332,7 +334,14 @@ async fn connect(
         .find(|(k, _)| k == "service_id")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
-    match tokio_tungstenite::connect_async(endpoint.url.as_str()).await {
+    let handshake = tokio::time::timeout(
+        HANDSHAKE_FOR,
+        tokio_tungstenite::connect_async(endpoint.url.as_str()),
+    );
+    let Ok(connected) = handshake.await else {
+        bail!("{host} did not answer the long connection's handshake within {HANDSHAKE_FOR:?}");
+    };
+    match connected {
         Ok((ws, _)) => Ok((ws, service)),
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let header = |name: &str| {
@@ -469,7 +478,7 @@ fn handle(
                         Taken::Done => (200, None),
                         Taken::Answer(answer) => (200, Some(answer)),
                         Taken::Refused => (403, None),
-                        Taken::Unreadable => (500, None),
+                        Taken::Unreadable | Taken::Busy => (500, None),
                     },
                     Err(e) => {
                         warn!(error = %e, "lark long connection: an event is not JSON");

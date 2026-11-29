@@ -32,11 +32,11 @@ const BOT_AGAIN: Duration = Duration::from_secs(30);
 /// How often the permissions the tenant granted are asked.
 const SCOPES_EVERY: Duration = Duration::from_mins(30);
 /// The permissions that give a bot every message of its groups.
-const SEE_ALL_SCOPES: [&str; 4] = [
+/// (`im:message.group_bot_msg:readonly` gives only other bots' messages.)
+const SEE_ALL_SCOPES: [&str; 3] = [
     "im:message.group_msg",
     "im:message.group_msg:readonly",
     "im:message.group_msg.include_bot:read",
-    "im:message.group_bot_msg:readonly",
 ];
 /// A group's name is asked again after this long.
 const TITLE_FOR: Duration = Duration::from_hours(1);
@@ -320,8 +320,8 @@ struct Known {
     members: HashMap<String, (Instant, HashMap<String, String>)>,
     threads: HashMap<String, Thread>,
     thread_order: VecDeque<String>,
-    /// When Lark last refused a group's name or members.
-    unreadable: Option<Instant>,
+    /// When Lark last refused a group's name or members, by group.
+    unreadable: HashMap<String, Instant>,
 }
 
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
@@ -488,6 +488,7 @@ pub fn removed(chat: &str) {
     let mut known = known();
     known.titles.remove(chat);
     known.members.remove(chat);
+    known.unreadable.remove(chat);
     let before = known.threads.len();
     known.threads.retain(|_, t| t.chat != chat);
     if known.threads.len() != before {
@@ -511,24 +512,38 @@ fn remember_title(known: &mut Known, chat: &str, title: Option<String>) {
         .insert(chat.to_string(), (Instant::now(), title));
 }
 
-/// Whether Lark refused a group's name or members a moment ago.
-fn unreadable(known: &Known) -> bool {
+/// Whether Lark refused the name or members of group `chat` a moment ago.
+fn unreadable(known: &Known, chat: &str) -> bool {
     known
         .unreadable
+        .get(chat)
         .is_some_and(|at| at.elapsed() < UNREADABLE_FOR)
 }
 
-/// Lark refused a group's name or members: said once, and not asked again
-/// for a while.
-fn refused(e: &anyhow::Error) {
+/// Lark's code for a call the app lacks the permission for.
+const NO_PERMISSION: i64 = 99_991_672;
+
+/// Lark refused the name or members of group `chat`: not asked again for a
+/// while. Lacking the permission is said once; another reason (an external
+/// group's members, which Lark gives no app) holds up that group only.
+fn refused(chat: &str, e: &anyhow::Error) {
     static TOLD: AtomicBool = AtomicBool::new(false);
-    if !TOLD.swap(true, Ordering::Relaxed) {
+    let permission = e
+        .downcast_ref::<crate::lark::Refused>()
+        .is_some_and(|r| r.code == NO_PERMISSION);
+    if permission && !TOLD.swap(true, Ordering::Relaxed) {
         warn!(
             error = %format!("{e:#}"),
             "lark: could not read a group's name or members; grant im:chat:readonly to name them to the agent"
         );
+    } else if !permission {
+        debug!(group = %format!("{PREFIX}{chat}"), error = %format!("{e:#}"), "lark: could not read a group's name or members");
     }
-    known().unreadable = Some(Instant::now());
+    let mut known = known();
+    if known.unreadable.len() >= GROUPS_KEPT && !known.unreadable.contains_key(chat) {
+        known.unreadable.clear();
+    }
+    known.unreadable.insert(chat.to_string(), Instant::now());
 }
 
 /// The name of group `chat`, asked of Lark at most every [`TITLE_FOR`].
@@ -540,7 +555,7 @@ async fn title(lark: &LarkClient, chat: &str) -> Option<String> {
         {
             return title.clone();
         }
-        if unreadable(&known) {
+        if unreadable(&known, chat) {
             return known.titles.get(chat).and_then(|(_, t)| t.clone());
         }
     }
@@ -550,7 +565,7 @@ async fn title(lark: &LarkClient, chat: &str) -> Option<String> {
             title
         }
         Err(e) => {
-            refused(&e);
+            refused(chat, &e);
             known().titles.get(chat).and_then(|(_, t)| t.clone())
         }
     }
@@ -569,7 +584,7 @@ async fn name(lark: &LarkClient, chat: &str, open_id: &str) -> Option<String> {
                 return None;
             }
         }
-        if unreadable(&known) {
+        if unreadable(&known, chat) {
             return None;
         }
     }
@@ -587,7 +602,7 @@ async fn name(lark: &LarkClient, chat: &str, open_id: &str) -> Option<String> {
             name
         }
         Err(e) => {
-            refused(&e);
+            refused(chat, &e);
             None
         }
     }

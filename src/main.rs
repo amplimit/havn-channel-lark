@@ -845,8 +845,8 @@ const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 const FILE_MAX_BYTES: usize = 30 * 1024 * 1024;
 
 /// Send `bytes`, a file the agent sent named `filename`: as an image Lark
-/// shows when its bytes are one (PNG, JPEG, GIF, WebP, at most 10 MB), else,
-/// or when Lark refuses it as one, as a file.
+/// shows when its bytes are one (PNG, JPEG, GIF, WebP, at most 10 MB), an
+/// MP4 as a video, else, or when Lark refuses it as one, as a file.
 async fn send_file(
     out: &Out,
     target: &mut Target<'_>,
@@ -881,9 +881,30 @@ async fn send_file(
             events::image_type(&bytes).map_or("bin", |(e, _)| e)
         )
     };
+    let mut kind = file_type(&name);
+    // Lark sends a file it took as an MP4 only as a video (230055 as a
+    // file); one it does not take as a video goes as a file.
+    if kind == "mp4" {
+        let sent = match out.lark.upload_file(bytes.clone(), &name, kind).await {
+            Ok(file_key) => {
+                target
+                    .send(&out.lark, "media", &json!({ "file_key": file_key }))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(_) => return Ok(()),
+            Err(e) if refused(&e) || format!("{e:#}").contains("file upload failed") => {
+                warn!(filename, error = %format!("{e:#}"), "lark refused a video; sending it as a file");
+            }
+            Err(e) => return Err(e),
+        }
+        kind = "stream";
+    }
     let file_key = out
         .lark
-        .upload_file(bytes, &name, file_type(&name))
+        .upload_file(bytes, &name, kind)
         .await
         .context("upload file to Lark")?;
     target
@@ -892,14 +913,14 @@ async fn send_file(
     Ok(())
 }
 
-/// Lark's `file_type` for a file named `name`.
+/// Lark's `file_type` for a file named `name`. An Opus file goes as any
+/// other: one taken as `opus` is sent only as a voice message.
 fn file_type(name: &str) -> &'static str {
     let extension = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match extension.as_str() {
-        "opus" => "opus",
         "mp4" => "mp4",
         "pdf" => "pdf",
         "doc" | "docx" => "doc",
@@ -969,7 +990,8 @@ mod tests {
         assert_eq!(file_type("report.PDF"), "pdf");
         assert_eq!(file_type("a.docx"), "doc");
         assert_eq!(file_type("sheet.xlsx"), "xls");
-        assert_eq!(file_type("talk.opus"), "opus");
+        assert_eq!(file_type("talk.opus"), "stream");
+        assert_eq!(file_type("clip.MP4"), "mp4");
         assert_eq!(file_type("archive.tar.gz"), "stream");
         assert_eq!(file_type("noextension"), "stream");
     }
