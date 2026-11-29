@@ -336,8 +336,8 @@ impl LarkClient {
     /// [`SlowDown`]. With `again`, a call that fails on the way (no answer,
     /// or HTTP 5xx) is made again, up to [`FAILED_TRIES`] in all: a message
     /// sent again carries the same `uuid`, which Lark sends once. A refusal
-    /// after a try made again is an error but not [`Refused`]: the first try
-    /// may have been sent.
+    /// after a try made again is an error but not [`Refused`], unless the
+    /// message replied to is gone: the first try may have been sent.
     async fn call(
         &self,
         req: reqwest::RequestBuilder,
@@ -422,8 +422,9 @@ impl LarkClient {
                 continue;
             }
             // A try before may have been sent: a refusal now is not one
-            // its caller may send again in another form.
-            if parsed.code != 0 && failed > 0 {
+            // its caller may send again in another form. A reply to a
+            // message that is gone was not, and goes to the chat.
+            if parsed.code != 0 && failed > 0 && !GONE.contains(&parsed.code) {
                 bail!(
                     "Lark refused a call made again (code={} msg={}); the first may have been sent",
                     parsed.code,

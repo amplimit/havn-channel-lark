@@ -1632,6 +1632,7 @@ fn flatten_post(content: &Value, mentions: &[Mention], bot: Option<&str>) -> Str
                             .replace('\\', "\\\\")
                             .replace('[', "\\[")
                             .replace(']', "\\]");
+                        let href = href.replace('\\', "%5C");
                         if href.contains([' ', '(', ')', '<', '>']) {
                             let _ = write!(out, "[{text}](<{}>)", href.replace(['<', '>'], ""));
                         } else {
@@ -1753,6 +1754,8 @@ mod tests {
         );
         let v = json!({"content": [[{"tag": "a", "text": "a\\", "href": "https://x.test/a"}]]});
         assert_eq!(flatten_post(&v, &[], None), "[a\\\\](https://x.test/a)");
+        let v = json!({"content": [[{"tag": "a", "text": "a", "href": "https://x.test/a\\"}]]});
+        assert_eq!(flatten_post(&v, &[], None), "[a](https://x.test/a%5C)");
         let v = json!({"content": [[{"tag": "code_block", "text": "a ``` b"}]]});
         assert_eq!(flatten_post(&v, &[], None), "````\na ``` b\n````");
     }
