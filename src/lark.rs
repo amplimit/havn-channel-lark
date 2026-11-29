@@ -536,10 +536,11 @@ impl LarkClient {
     /// Whether message `message_id` is one the bot sent: Lark names the app
     /// as its sender.
     pub async fn sent_by_bot(&self, message_id: &str) -> Result<bool> {
-        Ok(self
-            .message(message_id)
-            .await?
-            .first()
+        let items = self.message(message_id).await?;
+        Ok(items
+            .iter()
+            .find(|m| m.get("message_id").and_then(serde_json::Value::as_str) == Some(message_id))
+            .or_else(|| items.first())
             .is_some_and(|m| self.is_mine(m)))
     }
 

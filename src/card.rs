@@ -118,24 +118,34 @@ fn table_past(text: &str, mut fenced: bool) -> Option<usize> {
     };
     let mut tables = 0;
     let mut at = 0;
+    // The line before, which a delimiter row under it makes a header.
     let mut header: Option<(usize, &str)> = None;
+    // A table's rows go on while they have a `|`.
+    let mut in_table = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
+        // As `fence_after` takes fences: one that closes on its own line,
+        // as ```x```, opens none.
+        let fence = trimmed.starts_with("```") && (fenced || !trimmed[3..].contains("```"));
+        if fence {
             fenced = !fenced;
             header = None;
-        } else if !fenced
-            && delimiter(trimmed)
-            && let Some((start, head)) = header
-            && head.contains('|')
-        {
-            tables += 1;
-            if tables > TABLES_MAX {
-                return Some(start);
+            in_table = false;
+        } else if !(fenced || in_table && trimmed.contains('|')) {
+            if delimiter(trimmed)
+                && let Some((start, head)) = header
+                && head.contains('|')
+            {
+                tables += 1;
+                if tables > TABLES_MAX {
+                    return Some(start);
+                }
+                header = None;
+                in_table = true;
+            } else {
+                header = Some((at, line));
+                in_table = false;
             }
-            header = None;
-        } else {
-            header = (!fenced).then_some((at, line));
         }
         at += line.len();
     }
@@ -427,6 +437,12 @@ mod tests {
         assert_eq!(parts[0].matches("|---|").count(), 4);
         assert!(parts[1].starts_with("| a | b |"));
         assert_eq!(parts[1].matches("|---|").count(), 2);
+        // A row of dashes in a table is a row of it.
+        let dashes = format!("| a | b |\n|---|---|\n{}\n", "| - | - |\n".repeat(8));
+        assert_eq!(table_past(&dashes, false), None);
+        // A fence that closes on its own line opens no code.
+        let one_line = format!("```x```\n\n{}", table.repeat(6));
+        assert_eq!(split(&one_line).len(), 2);
         // A table in code is not one.
         let fenced = format!("```\n{}```", table.repeat(6));
         assert_eq!(split(&fenced).len(), 1);

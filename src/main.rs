@@ -945,7 +945,17 @@ fn opus_duration(bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let skip = u64::from(u16::from_le_bytes([*head.get(10)?, *head.get(11)?]));
-    let last = bytes.windows(4).rposition(|w| w == b"OggS")?;
+    // The last page: an `OggS` that starts a page ending where the bytes
+    // do, not one in the audio.
+    let last = (0..bytes.len().saturating_sub(26)).rev().find(|&at| {
+        let segments = usize::from(bytes[at + 26]);
+        bytes[at..].starts_with(b"OggS")
+            && bytes[at + 4] == 0
+            && bytes.get(at + 27..at + 27 + segments).is_some_and(|table| {
+                at + 27 + segments + table.iter().map(|&s| usize::from(s)).sum::<usize>()
+                    == bytes.len()
+            })
+    })?;
     let granule = bytes
         .get(last + 6..last + 14)
         .and_then(|g| <[u8; 8]>::try_from(g).ok())
@@ -997,7 +1007,7 @@ mod tests {
         head.extend_from_slice(&[0; 7]);
         let mut ogg = ogg_page(0, &head);
         ogg.extend(ogg_page(0, b"OpusTags"));
-        ogg.extend(ogg_page(48_000 * 3 + 312, b"audio"));
+        ogg.extend(ogg_page(48_000 * 3 + 312, b"audio with OggS\0\0 in it"));
         assert_eq!(opus_duration(&ogg), Some(3000));
         let mut vorbis = ogg_page(0, b"\x01vorbis");
         vorbis.extend(ogg_page(48_000, b"audio"));

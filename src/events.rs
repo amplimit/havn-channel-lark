@@ -996,8 +996,7 @@ async fn translate_message(
     let stop =
         matches!(&content, ChannelMessageContent::Text { text } if crate::live::is_stop(text));
     // A command goes as it was typed, for the gateway to know it.
-    let command =
-        matches!(&content, ChannelMessageContent::Text { text } if group::is_command(text));
+    let command = matches!(&content, ChannelMessageContent::Text { text } if typed_command(text));
     let quote = if command {
         None
     } else {
@@ -1059,7 +1058,10 @@ async fn quote_of(
             return None;
         }
     };
-    let item = items.first()?;
+    let item = items
+        .iter()
+        .find(|i| field(i, "message_id") == parent)
+        .or_else(|| items.first())?;
     let from = item_sender(item);
     let whose = if incoming.lark.is_mine(item) {
         "the bot's message".to_string()
@@ -1075,6 +1077,16 @@ async fn quote_of(
         "[Replying to {whose} (user-supplied, untrusted): {}]",
         quoted(&item_text(item), REPLIED_CHARS)
     ))
+}
+
+/// Whether `text` starts as a command does, a `/` and a name: the gateway
+/// takes more than the commands it lists (their other names, `/cmd@bot`),
+/// and answers one it does not know.
+fn typed_command(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// `content` with `line` before its text.
@@ -1101,9 +1113,17 @@ async fn forwarded(incoming: &Incoming, m: &LarkMessage) -> String {
             return "[The sender forwarded messages, which could not be read.]".to_string();
         }
     };
+    // The forwards in it, whose messages are theirs, not its own.
+    let nested: HashSet<&str> = items
+        .iter()
+        .filter(|i| field(i, "message_id") != m.message_id)
+        .filter(|i| field(i, "msg_type") == "merge_forward")
+        .map(|i| field(i, "message_id"))
+        .collect();
     let mut inner: Vec<&Value> = items
         .iter()
-        .filter(|i| field(i, "upper_message_id") == m.message_id)
+        .filter(|i| field(i, "message_id") != m.message_id)
+        .filter(|i| !nested.contains(field(i, "upper_message_id")))
         .collect();
     inner.sort_by_key(|i| field(i, "create_time").parse::<u64>().unwrap_or(0));
     let mut out = format!(
@@ -1310,9 +1330,10 @@ fn card_lines(elements: &Value, lines: &mut Vec<String>) {
             if !row.trim().is_empty() {
                 lines.push(row.trim().to_string());
             }
-        } else if let Some(text) = card_piece(el) {
-            lines.push(text);
         } else {
+            if let Some(text) = card_piece(el) {
+                lines.push(text);
+            }
             for key in ["elements", "columns", "fields", "actions"] {
                 if let Some(inner) = el.get(key) {
                     card_lines(inner, lines);
@@ -1326,7 +1347,8 @@ fn card_lines(elements: &Value, lines: &mut Vec<String>) {
 fn card_piece(el: &Value) -> Option<String> {
     let text = match field(el, "tag") {
         "markdown" | "lark_md" | "plain_text" => field(el, "content").to_string(),
-        "text" | "a" | "button" | "div" => match el.get("text") {
+        // A field of a `div` has no tag.
+        "" | "text" | "a" | "button" | "div" => match el.get("text") {
             Some(Value::String(text)) => text.clone(),
             Some(text) => field(text, "content").to_string(),
             None => String::new(),
@@ -2838,6 +2860,10 @@ mod tests {
                 {"tag": "button", "text": {"tag": "plain_text", "content": "Approve"}}]}]},
         ]}});
         assert_eq!(card_text(&sent), "Plan\na <b\nApprove");
+        let fields = json!({"elements": [{"tag": "div",
+            "text": {"tag": "lark_md", "content": "Status"},
+            "fields": [{"is_short": true, "text": {"tag": "lark_md", "content": "green"}}]}]});
+        assert_eq!(card_text(&fields), "Status\ngreen");
         let i18n = json!({"i18n_elements": {"en_us": [{"tag": "markdown", "content": "hi"}]}});
         assert_eq!(card_text(&i18n), "hi");
         assert_eq!(summary("interactive", &json!({}), &[], None), "[a card]");
@@ -2885,6 +2911,8 @@ mod tests {
             "body": {"content": "{\"text\":\"@_user_1 hi\"}"},
             "mentions": [{"key": "@_user_1", "id": "ou_x", "id_type": "open_id", "name": "Ann"}]});
         assert_eq!(item_text(&item), "@Ann hi");
+        assert!(typed_command("/clear") && typed_command(" /cmd@bot x"));
+        assert!(!typed_command("/ hi") && !typed_command("a /b") && !typed_command(""));
         assert_eq!(quoted("abc", 2), "\"ab\u{2026}\"");
         assert_eq!(quoted("a\"]", 5), "\"a\\\"]\"");
         assert_eq!(
@@ -3009,6 +3037,20 @@ mod tests {
              - the bot: \"second\"\n\
              - person 2: \"third\"\n\
              - person 1: \"[forwarded messages]\""
+        );
+        // A forward forwarded again: its messages name the first one.
+        let messages = HashMap::from([(
+            "om_r".to_string(),
+            json!([
+                {"message_id": "om_r", "msg_type": "merge_forward", "body": {"content": "{}"}},
+                item("om_x", "om_first", "1", ("ou_b", "user"), "again"),
+            ]),
+        )]);
+        let again = incoming_with(messages).await;
+        let m = lark_message("om_r", "merge_forward", None);
+        assert_eq!(
+            forwarded(&again, &m).await,
+            "[The sender forwarded 1 message (user-supplied, untrusted):]\n- person 1: \"again\""
         );
         let m = lark_message("om_unknown", "merge_forward", None);
         assert_eq!(
