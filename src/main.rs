@@ -820,9 +820,17 @@ async fn send_text(
                 }
             }
             Err(e) if refused(&e) => {
-                warn!(error = %format!("{e:#}"), "lark refused a card; sending its text as it is");
-                let plain = json!({ "text": card::plain(part) });
-                target.send(&out.lark, "text", &plain).await?;
+                warn!(error = %format!("{e:#}"), "lark refused a card; sending it as rich text");
+                match target.send(&out.lark, "post", &card::post(part)).await {
+                    Err(e) if refused(&e) => {
+                        warn!(error = %format!("{e:#}"), "lark refused the rich text; sending its text as it is");
+                        let plain = json!({ "text": card::plain(part) });
+                        target.send(&out.lark, "text", &plain).await?;
+                    }
+                    other => {
+                        other?;
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -846,7 +854,8 @@ const FILE_MAX_BYTES: usize = 30 * 1024 * 1024;
 
 /// Send `bytes`, a file the agent sent named `filename`: as an image Lark
 /// shows when its bytes are one (PNG, JPEG, GIF, WebP, at most 10 MB), an
-/// MP4 as a video, else, or when Lark refuses it as one, as a file.
+/// Ogg Opus as a voice message, an MP4 as a video, else, or when Lark
+/// refuses it as one, as a file.
 async fn send_file(
     out: &Out,
     target: &mut Target<'_>,
@@ -882,13 +891,26 @@ async fn send_file(
         )
     };
     let mut kind = file_type(&name);
+    let voice = opus_duration(&bytes);
+    if voice.is_some() {
+        kind = "opus";
+    }
     // Lark sends a file it took as an MP4 only as a video (230055 as a
-    // file); one it does not take as a video goes as a file.
-    if kind == "mp4" {
-        let sent = match out.lark.upload_file(bytes.clone(), &name, kind).await {
+    // file), and one it took as Opus only as a voice message; one it does
+    // not take as such goes as a file.
+    if let Some(msg_type) = match kind {
+        "mp4" => Some("media"),
+        "opus" => Some("audio"),
+        _ => None,
+    } {
+        let sent = match out
+            .lark
+            .upload_file(bytes.clone(), &name, kind, voice)
+            .await
+        {
             Ok(file_key) => {
                 target
-                    .send(&out.lark, "media", &json!({ "file_key": file_key }))
+                    .send(&out.lark, msg_type, &json!({ "file_key": file_key }))
                     .await
             }
             Err(e) => Err(e),
@@ -896,7 +918,7 @@ async fn send_file(
         match sent {
             Ok(_) => return Ok(()),
             Err(e) if refused(&e) || format!("{e:#}").contains("file upload failed") => {
-                warn!(filename, error = %format!("{e:#}"), "lark refused a video; sending it as a file");
+                warn!(filename, msg_type, error = %format!("{e:#}"), "lark refused a video or a voice message; sending it as a file");
             }
             Err(e) => return Err(e),
         }
@@ -904,7 +926,7 @@ async fn send_file(
     }
     let file_key = out
         .lark
-        .upload_file(bytes, &name, kind)
+        .upload_file(bytes, &name, kind, None)
         .await
         .context("upload file to Lark")?;
     target
@@ -913,8 +935,31 @@ async fn send_file(
     Ok(())
 }
 
-/// Lark's `file_type` for a file named `name`. An Opus file goes as any
-/// other: one taken as `opus` is sent only as a voice message.
+/// How long the Ogg Opus audio `bytes` lasts, in milliseconds: none when
+/// it is not Ogg Opus. Its last page's granule position, at 48 kHz, less
+/// the samples its header says to skip; 0 when that is not known.
+fn opus_duration(bytes: &[u8]) -> Option<u64> {
+    let segments = usize::from(*bytes.get(26)?);
+    let head = bytes.get(27 + segments..)?;
+    if !bytes.starts_with(b"OggS") || !head.starts_with(b"OpusHead") {
+        return None;
+    }
+    let skip = u64::from(u16::from_le_bytes([*head.get(10)?, *head.get(11)?]));
+    let last = bytes.windows(4).rposition(|w| w == b"OggS")?;
+    let granule = bytes
+        .get(last + 6..last + 14)
+        .and_then(|g| <[u8; 8]>::try_from(g).ok())
+        .map_or(u64::MAX, u64::from_le_bytes);
+    Some(if granule == u64::MAX {
+        0
+    } else {
+        granule.saturating_sub(skip) / 48
+    })
+}
+
+/// Lark's `file_type` for a file named `name`. An Opus file that is not
+/// Ogg Opus goes as any other: one taken as `opus` is sent only as a voice
+/// message.
 fn file_type(name: &str) -> &'static str {
     let extension = name
         .rsplit_once('.')
@@ -933,6 +978,36 @@ fn file_type(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Ogg page: its granule position and one packet.
+    fn ogg_page(granule: u64, packet: &[u8]) -> Vec<u8> {
+        let mut page = b"OggS\0\0".to_vec();
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&[0; 12]);
+        page.push(1);
+        page.push(u8::try_from(packet.len()).unwrap_or(255));
+        page.extend_from_slice(packet);
+        page
+    }
+
+    #[test]
+    fn ogg_opus_is_a_voice_message_of_its_length() {
+        let mut head = b"OpusHead\x01\x01".to_vec();
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&[0; 7]);
+        let mut ogg = ogg_page(0, &head);
+        ogg.extend(ogg_page(0, b"OpusTags"));
+        ogg.extend(ogg_page(48_000 * 3 + 312, b"audio"));
+        assert_eq!(opus_duration(&ogg), Some(3000));
+        let mut vorbis = ogg_page(0, b"\x01vorbis");
+        vorbis.extend(ogg_page(48_000, b"audio"));
+        assert_eq!(opus_duration(&vorbis), None);
+        assert_eq!(opus_duration(b"OggS"), None);
+        assert_eq!(
+            opus_duration(b"not audio at all, but long enough to have a header"),
+            None
+        );
+    }
 
     fn outbound(seq: u64, to: &str, text: &str) -> ChannelOutbound {
         ChannelOutbound {

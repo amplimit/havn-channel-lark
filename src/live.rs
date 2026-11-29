@@ -292,10 +292,26 @@ impl Written {
             let rows: &[Vec<types::Button>] = if with { buttons } else { &[] };
             let put = match self.put(lark, None, k, part, rows, true).await {
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                    let plain = serde_json::json!({ "text": card::plain(part) }).to_string();
-                    lark.post_message(self.answers_of(k), self.route(), "text", &plain, true)
+                    let post = card::post(part).to_string();
+                    let sent = match lark
+                        .post_message(self.answers_of(k), self.route(), "post", &post, true)
                         .await
-                        .map(|s| s.message_id)
+                    {
+                        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                            let plain =
+                                serde_json::json!({ "text": card::plain(part) }).to_string();
+                            lark.post_message(
+                                self.answers_of(k),
+                                self.route(),
+                                "text",
+                                &plain,
+                                true,
+                            )
+                            .await
+                        }
+                        other => other,
+                    };
+                    sent.map(|s| s.message_id)
                 }
                 other => other,
             };

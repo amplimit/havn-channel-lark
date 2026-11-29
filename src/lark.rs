@@ -536,24 +536,39 @@ impl LarkClient {
     /// Whether message `message_id` is one the bot sent: Lark names the app
     /// as its sender.
     pub async fn sent_by_bot(&self, message_id: &str) -> Result<bool> {
+        Ok(self
+            .message(message_id)
+            .await?
+            .first()
+            .is_some_and(|m| self.is_mine(m)))
+    }
+
+    /// Message `message_id` as Lark gives it (`GET /im/v1/messages`), a
+    /// card as its JSON: the message, then, for a forward of several, the
+    /// messages in it, each naming the forward it is in
+    /// (`upper_message_id`).
+    pub async fn message(&self, message_id: &str) -> Result<Vec<serde_json::Value>> {
         let req = self
             .http
-            .get(self.url_of(&["open-apis", "im", "v1", "messages", message_id]));
+            .get(self.url_of(&["open-apis", "im", "v1", "messages", message_id]))
+            .query(&[("card_msg_content_type", "user_card_content")]);
         let data = self.call(req, true, false).await?;
-        let sender = data
+        Ok(data
             .get("items")
-            .and_then(|i| i.get(0))
-            .and_then(|m| m.get("sender"))
+            .and_then(serde_json::Value::as_array)
             .cloned()
-            .unwrap_or_default();
-        let field = |name: &str| {
-            sender
-                .get(name)
+            .unwrap_or_default())
+    }
+
+    /// Whether `message`, as [`Self::message`] gives it, is the bot's.
+    pub fn is_mine(&self, message: &serde_json::Value) -> bool {
+        let sender = |name: &str| {
+            message
+                .pointer(&format!("/sender/{name}"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
-                .to_string()
         };
-        Ok(field("sender_type") == "app" && field("id") == self.app_id)
+        sender("sender_type") == "app" && sender("id") == self.app_id
     }
 
     /// The permissions the tenant granted the app (`/application/v6/scopes`,
@@ -739,6 +754,7 @@ impl LarkClient {
         bytes: Vec<u8>,
         file_name: &str,
         file_type: &str,
+        duration_ms: Option<u64>,
     ) -> Result<String> {
         #[derive(Deserialize)]
         struct Resp {
@@ -751,13 +767,16 @@ impl LarkClient {
         struct FileData {
             file_key: String,
         }
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .text("file_type", file_type.to_string())
-            .text("file_name", file_name.to_string())
-            .part(
-                "file",
-                reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string()),
-            );
+            .text("file_name", file_name.to_string());
+        if let Some(ms) = duration_ms {
+            form = form.text("duration", ms.to_string());
+        }
+        let form = form.part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string()),
+        );
         let parsed: Resp = self
             .http
             .post(self.url("/open-apis/im/v1/files"))

@@ -573,7 +573,7 @@ async fn title(lark: &LarkClient, chat: &str) -> Option<String> {
 
 /// The name of the person `open_id` in group `chat`, from its members, asked
 /// again for one not among them at most every [`MEMBERS_AGAIN`].
-async fn name(lark: &LarkClient, chat: &str, open_id: &str) -> Option<String> {
+pub async fn name(lark: &LarkClient, chat: &str, open_id: &str) -> Option<String> {
     {
         let known = known();
         if let Some((at, names)) = known.members.get(chat) {
