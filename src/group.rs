@@ -730,7 +730,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_threads_are_kept_off_the_events_path() {
-        let path = std::env::temp_dir().join(format!("lanting-lark-threads-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("lanting-lark-threads-{}", std::process::id()));
         let _ = std::fs::remove_file(path.with_extension("threads"));
         keep_beside(Some(&path));
         let Some(file) = THREADS_FILE.get().cloned() else {

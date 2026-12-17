@@ -134,7 +134,8 @@ impl Gateway {
     /// The bytes of a file an agent sent, at `path` as its outbound `File`
     /// names it. Only the gateway's own file paths are fetched.
     pub async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
-        let file = files_path(path).with_context(|| format!("not a lanting file path: {path:?}"))?;
+        let file =
+            files_path(path).with_context(|| format!("not a lanting file path: {path:?}"))?;
         let mut resp = self
             .http
             .get(self.files_url(&format!("/{file}"))?)
@@ -147,7 +148,11 @@ impl Gateway {
             bail!("lanting did not give the file ({status})");
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading the file from lanting")? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("reading the file from lanting")?
+        {
             bytes.extend_from_slice(&chunk);
             if bytes.len() > MAX_FILE_BYTES {
                 bail!(
@@ -195,8 +200,13 @@ mod tests {
 
     #[test]
     fn the_http_base_follows_the_websocket_url() {
-        let g = Gateway::new("wss://lanting.example.com/some/path?q=1", "t", "lark", "bot")
-            .expect("gateway");
+        let g = Gateway::new(
+            "wss://lanting.example.com/some/path?q=1",
+            "t",
+            "lark",
+            "bot",
+        )
+        .expect("gateway");
         let url = g.files_url("/a/b").expect("url");
         assert_eq!(
             url.as_str(),
