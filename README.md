@@ -1,8 +1,8 @@
 # lanting-channel-lark
 
-Lanting was called Havn up to its release 0.3.8, and this repository was `havn-channel-lark`. This release works with Lanting 0.4.0 and later; the versions this README names before 0.4.0 are Havn's.
+Lanting was called Havn up to its release 0.3.8, and this repository was `havn-channel-lark`. This release works with Lanting 0.4.0 and later; the gateway versions this README names before 0.4.0 are Havn's.
 
-A [lanting](https://github.com/amplimit/lanting) channel adapter for **Lark / Feishu**. It bridges the Lark IM API and lanting's `/api/v1/channel` WebSocket protocol (spec §3), so a lanting agent can chat with users over a Lark bot. Runs as a small daemon outside lanting's trust zone — lanting never sees your Lark credentials.
+A [Lanting](https://github.com/amplimit/lanting) channel adapter for **Lark / Feishu**. It bridges the Lark IM API and Lanting's `/api/v1/channel` WebSocket protocol (spec §3), so a Lanting agent can chat with users over a Lark bot. Runs as a small daemon outside Lanting's trust zone — Lanting never sees your Lark credentials.
 
 Sibling of [lanting-channel-telegram](https://github.com/amplimit/lanting-channel-telegram); shares the same lanting-side wire types and WS client.
 
@@ -40,13 +40,13 @@ The daemon waits for the gateway's first frame on each connection, which says wh
 3. **Events & Callbacks**:
    - Subscribe to the events **`im.message.receive_v1`** and **`application.bot.menu_v6`** (the bot's menu). For groups, also subscribe to **`im.chat.member.bot.added_v1`**, **`im.chat.member.bot.deleted_v1`** and **`im.chat.disbanded_v1`**. Subscribe as well to the callback **`card.action.trigger`** (presses on the bot's cards), on the **Callback Configuration** tab (回调配置), not among the events, where it brings no presses: by the long connection, or at the same Request URL, as the events.
    - **Long connection** (the default): choose **Receive events through persistent connection** (使用长连接接收事件). Lark checks that a client is connected when you save it, so start the daemon first (step 3).
-   - **Webhook** (`events = "webhook"`): set **Request URL** to `https://<your-public-host>/webhook` (reverse-proxy it to this daemon's `webhook_listen`), and copy the **Verification Token** and (recommended) set and copy an **Encrypt Key**. The URL must be reachable from Lark's servers: put it behind your reverse proxy / TLS, the same way you front the lanting gateway. Lark checks the URL when you save it, so start the daemon with the token and the key first (step 3).
+   - **Webhook** (`events = "webhook"`): set **Request URL** to `https://<your-public-host>/webhook` (reverse-proxy it to this daemon's `webhook_listen`), and copy the **Verification Token** and (recommended) set and copy an **Encrypt Key**. The URL must be reachable from Lark's servers: put it behind your reverse proxy / TLS, the same way you front the Lanting gateway. Lark checks the URL when you save it, so start the daemon with the token and the key first (step 3).
 4. **The bot's menu** (optional): under the bot's features, add menu items that send an event, each with a command's name as its event key (`new`, `stop`, `retry`, `model`, ...; the daemon's log lists the gateway's when it connects). Choosing one sends that command, as `/new` typed. Lark has no API for a bot's menu, so it is set up here.
 5. Create a version of the app and publish it for your tenant (the tenant's administrator approves it). Permissions, events and callbacks changed later take effect once a new version is published.
 
-### 2. lanting side
+### 2. Lanting side
 
-In lanting's `config.toml` (`~/.config/lanting/config.toml` of the user the gateway runs as, or `$LANTING_CONFIG`):
+In Lanting's `config.toml` (`~/.config/lanting/config.toml` of the user the gateway runs as, or `$LANTING_CONFIG`):
 
 ```toml
 [[channels.lark.accounts]]
@@ -59,7 +59,7 @@ account_id = "acme-lark-bot"
 agent_id = "<your-agent-uuid>"
 ```
 
-Store the adapter token in lanting's credential store (it's compared at WS upgrade):
+Store the adapter token in Lanting's credential store (it's compared at WS upgrade):
 
 ```bash
 lanting credential add channel:lark <a-long-random-string> --name acme-lark-bot
@@ -72,7 +72,7 @@ Who the bot answers is set on the account as for any channel (`dm_policy`, `allo
 ### 3. This daemon
 
 ```bash
-VERSION=0.2.17
+VERSION=0.3.0
 asset="lanting-channel-lark-$(uname -m)-unknown-linux-musl.tar.gz"
 base="https://github.com/amplimit/lanting-channel-lark/releases/download/v$VERSION"
 curl -fL -O "$base/$asset" -O "$base/$asset.sha256"
@@ -92,7 +92,7 @@ Under systemd, give it a `StateDirectory`, where it keeps the last reply deliver
 ```ini
 # /etc/systemd/system/lanting-channel-lark.service
 [Unit]
-Description=lanting channel adapter for Lark / Feishu
+Description=Lanting channel adapter for Lark / Feishu
 After=network.target lanting.service
 Wants=lanting.service
 
