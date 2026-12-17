@@ -1,6 +1,6 @@
-# havn-channel-lark — example config. Copy to config.toml and fill in.
+# lanting-channel-lark — example config. Copy to config.toml and fill in.
 # Keep this file readable only by the daemon's user: it holds the Lark
-# app secret and the havn adapter token in plaintext.
+# app secret and the lanting adapter token in plaintext.
 
 # Lark/Feishu app credentials (Developer Console → Credentials & Basic Info).
 app_id     = "cli_xxxxxxxxxxxxxxxx"
@@ -10,15 +10,15 @@ app_secret = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 # "https://open.feishu.cn".
 lark_base_url = "https://open.larksuite.com"
 
-# havn gateway WebSocket URL (no path — the daemon appends
+# lanting gateway WebSocket URL (no path — the daemon appends
 # /api/v1/channel?channel=&account=).
-havn_gateway = "ws://127.0.0.1:8100"
+lanting_gateway = "ws://127.0.0.1:8100"
 
-# Must match the credential the operator stored in havn under
+# Must match the credential the operator stored in lanting under
 #   (provider = "channel:lark", name = "<account_id>").
 adapter_token = "a-long-random-string"
 
-# Matches havn's [[channels.lark.accounts]] id, and the [[bindings]] account_id.
+# Matches lanting's [[channels.lark.accounts]] id, and the [[bindings]] account_id.
 channel_id = "lark"
 account_id = "acme-lark-bot"
 

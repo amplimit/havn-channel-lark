@@ -1,5 +1,5 @@
-//! Replies shown as they are written (havn issue #325), as
-//! havn-channel-discord shows them: the gateway's `Writing` frames of a
+//! Replies shown as they are written (lanting issue #325), as
+//! lanting-channel-discord shows them: the gateway's `Writing` frames of a
 //! reply go in one card, opened with its first text (the frames that only
 //! say it is being written open none: the Typing reaction shows meanwhile)
 //! and written out as the text comes, with a **Stop** button under it; a

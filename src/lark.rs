@@ -969,7 +969,7 @@ fn message_uuid() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let n = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("havn-{at:x}-{n:x}")
+    format!("lanting-{at:x}-{n:x}")
 }
 
 /// Whether Lark refused a reply because the message it answers is gone.
@@ -1044,7 +1044,7 @@ pub struct ChatEvent {
     pub name: Option<String>,
 }
 
-/// The sender's ids (havn issue #262): `open_id` is the person in this
+/// The sender's ids (lanting issue #262): `open_id` is the person in this
 /// app only; `union_id` the same person in every app of the same
 /// developer, which for an app made in a tenant (a custom app) is every
 /// custom app of the tenant.

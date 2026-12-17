@@ -1,11 +1,11 @@
-//! Group chats (havn issue #263): what the daemon knows of the groups the bot
+//! Group chats (lanting issue #263): what the daemon knows of the groups the bot
 //! is in, and what a group's message says to the gateway.
 //!
 //! A group message goes on to a gateway that said it takes them, with the
 //! group (`lark:<chat_id>`), its name, the sender's name and whether it is to
 //! the bot: it mentions the bot, replies to one of the bot's messages, or is
 //! one of the gateway's commands. A message in a thread (Lark's topic) is in
-//! a conversation of its own (havn issue #285), the thread (`lark:<thread_id>`),
+//! a conversation of its own (lanting issue #285), the thread (`lark:<thread_id>`),
 //! and what goes to it replies to a message in it, as Lark sends nothing to a
 //! thread itself: the thread's first message, kept beside the state file.
 //!
@@ -86,7 +86,7 @@ pub async fn learn_bot(lark: Arc<LarkClient>) {
     }
 }
 
-/// The gateway said it takes group messages (havn issue #263).
+/// The gateway said it takes group messages (lanting issue #263).
 static GATEWAY_GROUPS: AtomicBool = AtomicBool::new(false);
 /// The commands the gateway answers, as its last menu named them.
 static COMMANDS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -730,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_threads_are_kept_off_the_events_path() {
-        let path = std::env::temp_dir().join(format!("havn-lark-threads-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("lanting-lark-threads-{}", std::process::id()));
         let _ = std::fs::remove_file(path.with_extension("threads"));
         keep_beside(Some(&path));
         let Some(file) = THREADS_FILE.get().cloned() else {

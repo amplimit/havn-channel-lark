@@ -25,7 +25,7 @@ env:
 
 jobs:
   version:
-    # The adapter's version follows Havn's: vX.Y.Z of both go together.
+    # The adapter's version follows Lanting's: vX.Y.Z of both go together.
     # Before tagging, set `[package] version` to X.Y.Z and refresh
     # Cargo.lock (`cargo update -w`).
     name: tag matches crate version
@@ -96,7 +96,7 @@ jobs:
 
       - name: verify the binary is fully static
         run: |
-          bin="target/${{ matrix.target }}/release/havn-channel-lark"
+          bin="target/${{ matrix.target }}/release/lanting-channel-lark"
           file "$bin"
           file "$bin" | grep -q "statically linked" \
             || { echo "::error::$bin is not statically linked"; exit 1; }
@@ -108,10 +108,10 @@ jobs:
         id: pkg
         run: |
           triple="${{ matrix.target }}"
-          asset="havn-channel-lark-${triple}.tar.gz"
+          asset="lanting-channel-lark-${triple}.tar.gz"
           mkdir -p dist
           tar -czf "dist/${asset}" \
-            -C "target/${triple}/release" havn-channel-lark \
+            -C "target/${triple}/release" lanting-channel-lark \
             -C "${GITHUB_WORKSPACE}" config.example.toml LICENSE
           ( cd dist && sha256sum "${asset}" > "${asset}.sha256" )
           echo "asset=${asset}" >> "$GITHUB_OUTPUT"

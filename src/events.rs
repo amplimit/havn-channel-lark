@@ -6,7 +6,7 @@
 //! - checks the Verification Token, when one is configured,
 //! - drops one already taken, by `event_id` and by `message_id`, so Lark's
 //!   retries make no second turn,
-//! - translates each inbound message into a havn `ChannelInbound` and
+//! - translates each inbound message into a lanting `ChannelInbound` and
 //!   forwards it over the gateway WS, without the payload's Verification
 //!   Token and tenant key, its files first given to the gateway;
 //! - takes a press on one of the bot's cards (`card.action.trigger`) and
@@ -46,7 +46,7 @@ use tracing::{debug, info, warn};
 use crate::card;
 use crate::gateway::Gateway;
 use crate::group::{self, Place};
-use crate::havn_ws::Delivered;
+use crate::lanting_ws::Delivered;
 use crate::lark::{
     CardAction, ChatEvent, EventEnvelope, LarkClient, LarkMessage, Mention, MentionId, MenuEvent,
     MessageReceiveEvent, SenderId,
@@ -607,7 +607,7 @@ fn decrypt(encrypt_key: &str, b64: &str) -> Result<Value> {
     Ok(v)
 }
 
-/// The sender's id and its aliases (havn issue #262): the `union_id`, the
+/// The sender's id and its aliases (lanting issue #262): the `union_id`, the
 /// same person in every app of the tenant's, with the per-app `open_id` an
 /// older adapter gave as its alias; the `open_id` alone when Lark gives no
 /// `union_id`.
@@ -669,7 +669,7 @@ impl Incoming {
             Some(place) => place.conversation(),
             None => private.clone().unwrap_or_else(|| sender.clone()),
         };
-        // A reply's Stop button (havn issue #325): `/stop` from the person,
+        // A reply's Stop button (lanting issue #325): `/stop` from the person,
         // in their chat, while the reply is written; a person's presses
         // within 5 seconds count once. The button stays until the reply ends.
         match crate::live::stop_of(&said, &sender) {
@@ -853,7 +853,7 @@ fn toast(kind: &str, content: &str) -> Value {
     json!({ "toast": { "type": kind, "content": content } })
 }
 
-/// Translate one arrival into a havn `ChannelInbound` and send it over the
+/// Translate one arrival into a lanting `ChannelInbound` and send it over the
 /// WS: a private chat's, or a group's to a gateway that takes them, with its
 /// group and whether it is to the bot. A group message not to the bot goes as
 /// its text, or a line saying what it was, without its files; one to the bot
@@ -915,7 +915,7 @@ async fn translate_and_forward(incoming: Incoming, arrival: Arrival) {
         .await
         .is_err()
     {
-        warn!("lark: havn outbound channel closed; inbound dropped");
+        warn!("lark: lanting outbound channel closed; inbound dropped");
     }
 }
 
@@ -1442,11 +1442,11 @@ fn ev_message_payload(m: &crate::lark::LarkMessage) -> Value {
     serde_json::from_str(&m.content).unwrap_or(Value::Null)
 }
 
-/// Map a Lark message's parsed content into a havn `ChannelMessageContent`.
+/// Map a Lark message's parsed content into a lanting `ChannelMessageContent`.
 /// Text, rich text and locations as such. An image, a file, a voice
 /// message or a video is downloaded from Lark and given to the gateway
-/// (havn issue #106), which keeps it in the agent's inbox and transcribes a
-/// voice message when it is set up to (havn issue #164); the message names
+/// (lanting issue #106), which keeps it in the agent's inbox and transcribes a
+/// voice message when it is set up to (lanting issue #164); the message names
 /// it, or says it could not be received. A sticker, which Lark lets no bot
 /// download, is a line saying so. `said` is the text of a text or rich text
 /// message, as [`written_of`] gave it; a file of a group's message is given
@@ -1622,7 +1622,7 @@ fn file_message(
     match received {
         Ok(attachment) => attachments.push(attachment),
         Err(e) => {
-            warn!(name, error = %format!("{e:#}"), "could not pass a file on to havn");
+            warn!(name, error = %format!("{e:#}"), "could not pass a file on to lanting");
             if !text.is_empty() {
                 text.push_str("\n\n");
             }

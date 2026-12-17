@@ -1,14 +1,16 @@
-# havn-channel-lark
+# lanting-channel-lark
 
-A [havn](https://github.com/amplimit/havn) channel adapter for **Lark / Feishu**. It bridges the Lark IM API and havn's `/api/v1/channel` WebSocket protocol (spec §3), so a havn agent can chat with users over a Lark bot. Runs as a small daemon outside havn's trust zone — havn never sees your Lark credentials.
+Lanting was called Havn up to its release 0.3.8, and this repository was `havn-channel-lark`. This release works with Lanting 0.4.0 and later; the versions this README names before 0.4.0 are Havn's.
 
-Sibling of [havn-channel-telegram](https://github.com/amplimit/havn-channel-telegram); shares the same havn-side wire types and WS client.
+A [lanting](https://github.com/amplimit/lanting) channel adapter for **Lark / Feishu**. It bridges the Lark IM API and lanting's `/api/v1/channel` WebSocket protocol (spec §3), so a lanting agent can chat with users over a Lark bot. Runs as a small daemon outside lanting's trust zone — lanting never sees your Lark credentials.
+
+Sibling of [lanting-channel-telegram](https://github.com/amplimit/lanting-channel-telegram); shares the same lanting-side wire types and WS client.
 
 ## How it works
 
 ```
-Lark user ──long connection (or webhook)──▶ havn-channel-lark ──WS /api/v1/channel──▶ havn gateway ──▶ agent
-Lark user ◀──IM send/reply──────────────── havn-channel-lark ◀──WS outbound──────── havn gateway ◀──┘
+Lark user ──long connection (or webhook)──▶ lanting-channel-lark ──WS /api/v1/channel──▶ lanting gateway ──▶ agent
+Lark user ◀──IM send/reply──────────────── lanting-channel-lark ◀──WS outbound──────── lanting gateway ◀──┘
 ```
 
 - **Inbound** comes over Lark's **long connection** (`events = "long_connection"`, the default for a config that does not set up a webhook): the daemon opens a WebSocket to Lark (Feishu's 长连接, the event subscription Lark's own SDKs use) and gets the app's events on it, so it needs no public address, domain or certificate. It asks `<lark_base_url>/callback/ws/endpoint` for a fresh address each time it connects, pings as often as Lark asks (every 2 minutes unless Lark says otherwise), answers each event at once, and connects again whenever the connection drops or goes quiet for two pings: the first time after a random wait of up to 30 seconds (or what Lark says), then every 2 minutes (or what Lark says), without end; while Lark refuses the app (a wrong id or secret), the wait doubles each time, up to 30 minutes; a handshake not answered within 45 seconds is given up and tried again the same way. Lark gives each event to one of the clients connected for the app, so run one daemon for an app: two would each get some of its events. An event Lark cuts in parts is put together, up to 64 parts and 4 MB; a larger one is dropped. With `events = "webhook"`, Lark sends the events as HTTP requests instead: the daemon serves `POST /webhook` on `webhook_listen` (default `0.0.0.0:8090`), which you point Lark's "Request URL" at. A config without `events` that sets `verification_token` or `webhook_listen`, as every config of this adapter did before the long connection, stays on the webhook; the log says which way events come, and why. The webhook answers Lark's `url_verification` challenge and refuses events whose Verification Token does not match. With an Encrypt Key, a request that carries Lark's signature (`X-Lark-Signature`) is checked before anything else is read of it and refused when the signature does not match or its timestamp is more than 5 minutes from the daemon's clock, so a request seen on the way cannot be sent again later; an event without a signature is refused. Either way an encrypted event is decrypted with `encrypt_key`.
@@ -20,14 +22,14 @@ Lark (`https://open.larksuite.com`) and Feishu (`https://open.feishu.cn`) speak 
 
 ## Sender ids
 
-A sender is `lark:<union_id>`: the same person in every app of the same developer, which for apps made in your tenant (custom apps) is every custom app of the tenant. So a Lark account connected to a Havn account through one of your bots is that Havn user on all of them (see [Connecting a chat account](https://github.com/amplimit/Havn#connecting-a-chat-account)), and `allow_from` and `admins` take `lark:on_...` ids. A message from someone Lark gives no `union_id` for goes by their `open_id` (`lark:ou_...`), which is per app.
+A sender is `lark:<union_id>`: the same person in every app of the same developer, which for apps made in your tenant (custom apps) is every custom app of the tenant. So a Lark account connected to a Lanting account through one of your bots is that Lanting user on all of them (see [Connecting a chat account](https://github.com/amplimit/lanting#connecting-a-chat-account)), and `allow_from` and `admins` take `lark:on_...` ids. A message from someone Lark gives no `union_id` for goes by their `open_id` (`lark:ou_...`), which is per app.
 
-Each message also names the sender's `open_id`, the id this adapter gave before. A gateway of 0.2.17 or later notes it, for the account, as an id the sender went by, and keeps what it had under it: the `open_id`'s admission counts for the `union_id` both ways, so their chats from before, scheduled tasks and replies on their way still reach them, and an `open_id` in `allow_from` or `admins` still matches (the gateway's log says to replace it). Only the connection to a Havn account moves to the `union_id`, once the bot the message came through knows the `open_id`; then their chats from before are listed under **in chat apps** with the new ones. Their next message starts a new chat. See [Connecting a chat account](https://github.com/amplimit/Havn#connecting-a-chat-account).
+Each message also names the sender's `open_id`, the id this adapter gave before. A gateway of 0.2.17 or later notes it, for the account, as an id the sender went by, and keeps what it had under it: the `open_id`'s admission counts for the `union_id` both ways, so their chats from before, scheduled tasks and replies on their way still reach them, and an `open_id` in `allow_from` or `admins` still matches (the gateway's log says to replace it). Only the connection to a Lanting account moves to the `union_id`, once the bot the message came through knows the `open_id`; then their chats from before are listed under **in chat apps** with the new ones. Their next message starts a new chat. See [Connecting a chat account](https://github.com/amplimit/lanting#connecting-a-chat-account).
 
 The daemon waits for the gateway's first frame on each connection, which says whether it takes these ids. With an older gateway, senders go by their `open_id` as before, and links are per app. Once a gateway took them, the state file says so (`"aliases": true`), and the daemon gives `union_id`s from then on, even to an older gateway, as a connection that moved is under the `union_id`. Going back:
 
 - **To an adapter that gives `open_id`s** (this one with `"aliases": true` taken out of the state file while it is stopped, or one before it): the gateway finds their admissions and chats under the `open_id`s, where they were, but a connection that moved is under the `union_id`: connect again (**chat apps** > **connect**).
-- **To a gateway before 0.2.17**: it cannot open the database 0.2.17 migrated, so it means the backup taken before the update (`havn restore`), which has no `union_id`s. Give `open_id`s again as above first, or the senders come to it as people it does not know.
+- **To a gateway before 0.2.17**: it cannot open the database 0.2.17 migrated, so it means the backup taken before the update (`lanting restore`), which has no `union_id`s. Give `open_id`s again as above first, or the senders come to it as people it does not know.
 
 ## Setup
 
@@ -38,13 +40,13 @@ The daemon waits for the gateway's first frame on each connection, which says wh
 3. **Events & Callbacks**:
    - Subscribe to the events **`im.message.receive_v1`** and **`application.bot.menu_v6`** (the bot's menu). For groups, also subscribe to **`im.chat.member.bot.added_v1`**, **`im.chat.member.bot.deleted_v1`** and **`im.chat.disbanded_v1`**. Subscribe as well to the callback **`card.action.trigger`** (presses on the bot's cards), on the **Callback Configuration** tab (回调配置), not among the events, where it brings no presses: by the long connection, or at the same Request URL, as the events.
    - **Long connection** (the default): choose **Receive events through persistent connection** (使用长连接接收事件). Lark checks that a client is connected when you save it, so start the daemon first (step 3).
-   - **Webhook** (`events = "webhook"`): set **Request URL** to `https://<your-public-host>/webhook` (reverse-proxy it to this daemon's `webhook_listen`), and copy the **Verification Token** and (recommended) set and copy an **Encrypt Key**. The URL must be reachable from Lark's servers: put it behind your reverse proxy / TLS, the same way you front the havn gateway. Lark checks the URL when you save it, so start the daemon with the token and the key first (step 3).
+   - **Webhook** (`events = "webhook"`): set **Request URL** to `https://<your-public-host>/webhook` (reverse-proxy it to this daemon's `webhook_listen`), and copy the **Verification Token** and (recommended) set and copy an **Encrypt Key**. The URL must be reachable from Lark's servers: put it behind your reverse proxy / TLS, the same way you front the lanting gateway. Lark checks the URL when you save it, so start the daemon with the token and the key first (step 3).
 4. **The bot's menu** (optional): under the bot's features, add menu items that send an event, each with a command's name as its event key (`new`, `stop`, `retry`, `model`, ...; the daemon's log lists the gateway's when it connects). Choosing one sends that command, as `/new` typed. Lark has no API for a bot's menu, so it is set up here.
 5. Create a version of the app and publish it for your tenant (the tenant's administrator approves it). Permissions, events and callbacks changed later take effect once a new version is published.
 
-### 2. havn side
+### 2. lanting side
 
-In havn's `config.toml` (`~/.config/havn/config.toml` of the user the gateway runs as, or `$HAVN_CONFIG`):
+In lanting's `config.toml` (`~/.config/lanting/config.toml` of the user the gateway runs as, or `$LANTING_CONFIG`):
 
 ```toml
 [[channels.lark.accounts]]
@@ -57,50 +59,50 @@ account_id = "acme-lark-bot"
 agent_id = "<your-agent-uuid>"
 ```
 
-Store the adapter token in havn's credential store (it's compared at WS upgrade):
+Store the adapter token in lanting's credential store (it's compared at WS upgrade):
 
 ```bash
-havn credential add channel:lark <a-long-random-string> --name acme-lark-bot
+lanting credential add channel:lark <a-long-random-string> --name acme-lark-bot
 ```
 
-Editing `[[channels]]` / `[[bindings]]` is **restart-class** — run `havn gateway restart` to apply (spec §8.4).
+Editing `[[channels]]` / `[[bindings]]` is **restart-class** — run `lanting gateway restart` to apply (spec §8.4).
 
-Who the bot answers is set on the account as for any channel (`dm_policy`, `allow_from`, invite codes; see [Channel Adapters](https://github.com/amplimit/Havn#channel-adapters) in the Havn README). Letting a Lark account talk to the bot does not tell Havn whose it is: the gateway answers it as someone other than the agent's owner. For the account you use yourself, open the agent's settings page in the dashboard, **chat apps** > **connect**, and send the bot `/start` and the code it shows (`/start <code>`; a bare code is passed on to the agent when the bot already answers you); the bot replies "Connected to Havn account <name>." Until then the bot treats you as someone else: the agent's shell, file and memory tools wait for your approval in the dashboard's web chat, nothing you say there changes its memory, and the admin commands (`/model`, ...) need your id in `admins`, and even then the calls that wait for the owner (shell, files, memory, MCP) are approved only from the web chat.
+Who the bot answers is set on the account as for any channel (`dm_policy`, `allow_from`, invite codes; see [Channel Adapters](https://github.com/amplimit/lanting#channel-adapters) in the Lanting README). Letting a Lark account talk to the bot does not tell Lanting whose it is: the gateway answers it as someone other than the agent's owner. For the account you use yourself, open the agent's settings page in the dashboard, **chat apps** > **connect**, and send the bot `/start` and the code it shows (`/start <code>`; a bare code is passed on to the agent when the bot already answers you); the bot replies "Connected to Lanting account <name>." Until then the bot treats you as someone else: the agent's shell, file and memory tools wait for your approval in the dashboard's web chat, nothing you say there changes its memory, and the admin commands (`/model`, ...) need your id in `admins`, and even then the calls that wait for the owner (shell, files, memory, MCP) are approved only from the web chat.
 
 ### 3. This daemon
 
 ```bash
 VERSION=0.2.17
-asset="havn-channel-lark-$(uname -m)-unknown-linux-musl.tar.gz"
-base="https://github.com/amplimit/havn-channel-lark/releases/download/v$VERSION"
+asset="lanting-channel-lark-$(uname -m)-unknown-linux-musl.tar.gz"
+base="https://github.com/amplimit/lanting-channel-lark/releases/download/v$VERSION"
 curl -fL -O "$base/$asset" -O "$base/$asset.sha256"
 sha256sum -c "$asset.sha256"
 tar -xzf "$asset"
-sudo install -m 755 havn-channel-lark /usr/local/bin/
+sudo install -m 755 lanting-channel-lark /usr/local/bin/
 cp config.example.toml config.toml   # then fill it in
-havn-channel-lark --config ./config.toml
+lanting-channel-lark --config ./config.toml
 ```
 
-Or build it from source: `cargo build --release --locked`, then run `target/release/havn-channel-lark`.
+Or build it from source: `cargo build --release --locked`, then run `target/release/lanting-channel-lark`.
 
-The `adapter_token` in `config.toml` must equal the random string you gave `havn credential add`.
+The `adapter_token` in `config.toml` must equal the random string you gave `lanting credential add`.
 
 Under systemd, give it a `StateDirectory`, where it keeps the last reply delivered:
 
 ```ini
-# /etc/systemd/system/havn-channel-lark.service
+# /etc/systemd/system/lanting-channel-lark.service
 [Unit]
-Description=havn channel adapter for Lark / Feishu
-After=network.target havn.service
-Wants=havn.service
+Description=lanting channel adapter for Lark / Feishu
+After=network.target lanting.service
+Wants=lanting.service
 
 [Service]
-ExecStart=/usr/local/bin/havn-channel-lark --config /etc/havn-channel-lark/config.toml
+ExecStart=/usr/local/bin/lanting-channel-lark --config /etc/lanting-channel-lark/config.toml
 Restart=always
 RestartSec=5
-User=havn-lark
+User=lanting-lark
 # Where it keeps the last reply delivered, to resume after a restart.
-StateDirectory=havn-channel-lark
+StateDirectory=lanting-channel-lark
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -117,7 +119,7 @@ WantedBy=multi-user.target
 - **What a message replies to.** A message to the bot that replies to another goes to the agent after a line saying whose that message is (the bot's, the sender's own, or a group member's, by name) and what it says (at most 500 characters, quoted, as the sender's and not to be trusted). The message is asked of Lark (`im:message`); one Lark does not give is left out. In a thread, the thread's first message, which every message in it answers, is not named.
 - **Forwarded chats** (`merge_forward`): the messages in one are asked of Lark and go to the agent oldest first, at most 50 of at most 2000 characters each, each with who wrote it (the bot, a member of the group by name, else "person 1", "person 2" in the order they first wrote), quoted; an image or a file in it is named, not fetched, and a forward in it is a line saying so.
 - **Other messages** go as a line saying what they are: a card with its text (a card someone forwards), a group's or a person's card, an event, a video meeting, a task, a poll with its options, a folder, a red packet; one Lark adds later is named by its kind.
-- **Files both ways.** An image, a file, a voice message or a video someone sends is downloaded from Lark (at most 25 MB) and saved in the agent's inbox by the gateway, which also reads the text of a PDF, Word document or spreadsheet, and transcribes a voice message (`voice.ogg`) when `[transcription]` is set in its config.toml (see [Voice messages](https://github.com/amplimit/havn#voice-messages) in the Havn README); the agent gets the message with its file, a voice message with a line saying how long it is. A file that cannot be passed on is named in the message, with what went wrong, so the agent can say so. A sticker, which Lark lets no bot download, is a line saying so. A file the agent sends is fetched from the gateway and posted as an image when its bytes are one Lark shows (PNG, JPEG, GIF or WebP, at most 10 MB; one Lark refuses goes as a file), an MP4 as a video, an Ogg Opus as a voice message of its length (one Lark does not take as such goes as a file), else as a file (Lark's `pdf`, `doc`, `xls` or `ppt` by its extension, else `stream`; at most 30 MB); its caption follows it as a card. An image at an address of the agent's own goes as `[image: <url>]`: the daemon fetches only the gateway's files.
+- **Files both ways.** An image, a file, a voice message or a video someone sends is downloaded from Lark (at most 25 MB) and saved in the agent's inbox by the gateway, which also reads the text of a PDF, Word document or spreadsheet, and transcribes a voice message (`voice.ogg`) when `[transcription]` is set in its config.toml (see [Voice messages](https://github.com/amplimit/lanting#voice-messages) in the Lanting README); the agent gets the message with its file, a voice message with a line saying how long it is. A file that cannot be passed on is named in the message, with what went wrong, so the agent can say so. A sticker, which Lark lets no bot download, is a line saying so. A file the agent sends is fetched from the gateway and posted as an image when its bytes are one Lark shows (PNG, JPEG, GIF or WebP, at most 10 MB; one Lark refuses goes as a file), an MP4 as a video, an Ogg Opus as a voice message of its length (one Lark does not take as such goes as a file), else as a file (Lark's `pdf`, `doc`, `xls` or `ppt` by its extension, else `stream`; at most 30 MB); its caption follows it as a card. An image at an address of the agent's own goes as `[image: <url>]`: the daemon fetches only the gateway's files.
 - **Replies as cards.** The agent's Markdown is sent as a Lark card (JSON 2.0, `markdown`), which shows headings, bold, italic, strikethrough, links, inline code, code blocks with their language, lists, quotes and tables. Outside code, a `<` is written as `&#60;`, so tags such as `<at id=all>` show as written and mention no one, and an image becomes a link (a card shows only images uploaded to Lark). A long reply goes in several cards of at most 4000 characters (under Lark's 30 KB a message) and 4 tables (a card shows no more), cut at paragraph, line or word breaks or before a table, a code block cut in two closed and opened again. A card Lark refuses goes as rich text (`post`) in one `md` element, which Lark still shows as Markdown, and one Lark refuses as that as plain text, each with a zero-width space after each `<`.
 - **Replies as they are written**, from a gateway of 0.2.15 or later. When the agent's reply has its first text, the daemon sends one card with it and a **Stop** button under it (until then the `Typing` reaction shows that a reply is coming, and a typed `/stop` works), and writes it out as the model writes, at most once a second (Lark takes 1000 changes of cards a minute of an app): the card is a card entity (Lark's CardKit) with its streaming mode on, whose text Lark writes out from what it showed, and its streaming ends with the reply. When its buttons change (the end, or a part that moves the button to the next card) its streaming is turned off and the card is made anew; Lark ends a card's streaming 10 minutes from its start, and the card is made anew each time after that (Lark takes 10 changes a second of a card); a reply longer than one card (4000 characters) goes on in the next, and the button moves to the last. The text the model writes before it uses a tool stays as a card of its own, keeping the button while the tool runs, and the reply goes on in a card below it. The finished reply takes the place of what was shown, and the button goes; what cannot be put in its cards (one recalled, Lark kept refusing) is sent in new cards (and then what was shown is made to show nothing, or to say that the reply goes on below when Lark refuses a card that shows nothing). An update Lark refuses for another reason than slowing down is tried again only once the text changes, or at the end. When Lark asks the bot to slow down, an update waits for the next one, and the finished reply waits as Lark asks (in its chat only). **Stop** does what `/stop` does, for the same people, and the text written so far stays, followed by `(stopped)`; the button stays until the reply ends, as the gateway decides who may stop it, and a person's presses within 5 seconds count once. One pressed after its reply ended stops nothing and says so. While the agent thinks, runs a tool or waits for an approval, the gateway says every minute that the reply is still being written; a reply that hears nothing for 3 minutes (the agent or the gateway went away) keeps what it showed and loses its button, and nothing was shown for one that never had text. The daemon does not recall its cards, as a bot's recall can show in the chat; a card no longer needed (a long reply whose text came out shorter) is updated to show nothing (or to say that the reply ends above, when Lark refuses that), and recalled only when that fails. A reply that ends with buttons or a question, or with a file, goes as such: what was shown of its call keeps its text and loses its button, and an end that says nothing more leaves what was shown; after a part that is one, the reply goes on below it. A card being written when the daemon stopped stays as it was. With an older gateway, replies come once written, as before.
 - **Buttons.** Buttons the gateway puts under a message (such as **Approve** and **Deny** on a step waiting for approval, or the options of the agent's `ask_choice`) are buttons under its card, on the last of a long reply. A press goes to the gateway as if the person who pressed it had typed the button's command, with the same checks; it is answered at once, with the card shown again without its buttons, so it is pressed once. Only the person the card was sent to may press it: someone else, as in a forwarded copy, is told it is not theirs. A card sent to a group may be pressed by anyone in that group, and only there (see "Groups"). A press is taken on a card the daemon sent and remembers (the last 256), or in the person's private chat with the bot: a copy forwarded into a group and pressed there is not, so the agent's reply, which goes to the person in their private chat, never lands in a group. A card sent before a restart keeps its buttons, and its press is taken once the person's messages showed their chat; a second press is told it was answered. When the person's chat has as many messages waiting as it may (64), a press is told to try again, and the card keeps its buttons.
@@ -128,7 +130,7 @@ WantedBy=multi-user.target
 
 ## Groups
 
-Add the bot to a group, and let the group use it on the gateway. Use the account's `group_policy` in the gateway's config.toml (`off` by default), `allow_groups`, or the agent's settings page (see [Group chats](https://github.com/amplimit/havn#group-chats) in the Havn README). A group is `lark:` and its chat id (`lark:oc_...`); the daemon's log names it when the bot is added to a group.
+Add the bot to a group, and let the group use it on the gateway. Use the account's `group_policy` in the gateway's config.toml (`off` by default), `allow_groups`, or the agent's settings page (see [Group chats](https://github.com/amplimit/lanting#group-chats) in the Lanting README). A group is `lark:` and its chat id (`lark:oc_...`); the daemon's log names it when the bot is added to a group.
 
 Group messages go on only to a gateway that says it takes them: an older one would take them for private messages. Until the gateway says so (the first moment after the daemon connects), they are dropped.
 
@@ -168,7 +170,7 @@ The daemon asks Lark which permissions the tenant granted when it starts, when t
 
 **The bot added or removed.** The daemon notes the bot being added to a group, with the group's name, and being removed from one, or the group being disbanded. When the bot leaves, the daemon forgets the group's threads.
 
-**Voice messages are transcribed by the gateway now**, with `[transcription]` in its config.toml (see [Voice messages](https://github.com/amplimit/havn#voice-messages)): the adapter's `openai_api_key`, `whisper_base_url` and `whisper_model` are ignored. A config that still has them loads, and the log says so; move the key to the gateway's `[transcription]`.
+**Voice messages are transcribed by the gateway now**, with `[transcription]` in its config.toml (see [Voice messages](https://github.com/amplimit/lanting#voice-messages)): the adapter's `openai_api_key`, `whisper_base_url` and `whisper_model` are ignored. A config that still has them loads, and the log says so; move the key to the gateway's `[transcription]`.
 
 ## License
 

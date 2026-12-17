@@ -1,4 +1,4 @@
-//! WebSocket client to a havn gateway's `/api/v1/channel` endpoint
+//! WebSocket client to a lanting gateway's `/api/v1/channel` endpoint
 //! (spec §3). Owns one bidirectional WS, exposes a tx/rx pair to the
 //! daemon's main loop, and reconnects with backoff on disconnect.
 //!
@@ -12,9 +12,9 @@
 //!   that came after it, before any new one
 //! - heartbeat via `ChannelFrame::Ping` / `Pong`
 //! - `writing=true` in the upgrade: replies come as they are written
-//!   (`ChannelFrame::Writing`, havn issue #325) from a gateway that does so
+//!   (`ChannelFrame::Writing`, lanting issue #325) from a gateway that does so
 //! - the gateway's first frame, `ChannelFrame::Commands`, says whether it
-//!   takes a sender's aliases (havn issue #262): until one does, an inbound
+//!   takes a sender's aliases (lanting issue #262): until one does, an inbound
 //!   goes with the id an older gateway knows its sender by; once one did,
 //!   kept in the state file, never again
 
@@ -73,19 +73,19 @@ impl std::fmt::Debug for WsConfig {
 }
 
 /// Where the daemon is in the gateway's numbering of its replies, as
-/// havn-channel-telegram keeps it: the last one it got, to resume from
+/// lanting-channel-telegram keeps it: the last one it got, to resume from
 /// when it reconnects, and where a restart resumes from, kept in a file.
 /// Replies are delivered by the worker of their chat, so a later one may
 /// be delivered before an earlier one of a slower chat: the file keeps the
 /// last seq up to which every reply was delivered, and those after it that
-/// were, which a restart does not deliver again (havn issue #325).
+/// were, which a restart does not deliver again (lanting issue #325).
 #[derive(Debug)]
 pub struct Delivered {
     path: Option<PathBuf>,
     account_id: String,
     got: Mutex<Option<u64>>,
     marks: Mutex<Marks>,
-    /// A gateway took the senders' aliases (havn issue #262): from then on
+    /// A gateway took the senders' aliases (lanting issue #262): from then on
     /// senders go by their new ids, as their links moved to them.
     aliases: std::sync::atomic::AtomicBool,
     /// A write that failed is said once.
@@ -346,26 +346,26 @@ async fn connection_loop(
                     channel = %cfg.channel_id,
                     account = %cfg.account_id,
                     since = ?cfg.delivered.since(),
-                    "havn WS connected"
+                    "lanting WS connected"
                 );
                 backoff = RECONNECT_BACKOFF_MIN;
 
                 let outcome = run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await;
                 match outcome {
                     SessionEnd::OutboundClosed => {
-                        info!("havn WS: outbound channel closed; daemon shutting down");
+                        info!("lanting WS: outbound channel closed; daemon shutting down");
                         return;
                     }
                     SessionEnd::WsClosed => {
-                        warn!("havn WS: connection lost; will reconnect");
+                        warn!("lanting WS: connection lost; will reconnect");
                     }
                     SessionEnd::WsError(e) => {
-                        warn!(error = %e, "havn WS: error on connection; will reconnect");
+                        warn!(error = %e, "lanting WS: error on connection; will reconnect");
                     }
                 }
             }
             Err(e) => {
-                warn!(error = %e, backoff_s = backoff.as_secs(), "havn WS: connect failed; backing off");
+                warn!(error = %e, backoff_s = backoff.as_secs(), "lanting WS: connect failed; backing off");
             }
         }
         tokio::time::sleep(backoff).await;
@@ -376,10 +376,10 @@ async fn connection_loop(
 async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     // Build the WS URL with query params per spec §3.1.
     let mut url = url::Url::parse(&cfg.gateway_url)
-        .with_context(|| format!("parse havn_gateway URL {:?}", cfg.gateway_url))?;
+        .with_context(|| format!("parse lanting_gateway URL {:?}", cfg.gateway_url))?;
     // Replace any existing path; spec mandates `/api/v1/channel`.
     url.set_path("/api/v1/channel");
-    // Replies are shown as they are written (havn issue #325): a gateway
+    // Replies are shown as they are written (lanting issue #325): a gateway
     // that knows it sends them so, an older one ignores it.
     url.query_pairs_mut()
         .clear()
@@ -437,7 +437,7 @@ async fn run_session(
         Err(_) => {}
     }
     if !delivered.takes_aliases() {
-        info!("havn WS: the gateway does not take sender aliases; senders go by their open_id");
+        info!("lanting WS: the gateway does not take sender aliases; senders go by their open_id");
     }
     loop {
         tokio::select! {
@@ -451,7 +451,7 @@ async fn run_session(
                 let s = match serde_json::to_string(&for_gateway(frame, delivered.takes_aliases())) {
                     Ok(s) => s,
                     Err(e) => {
-                        warn!(error = %e, "havn WS: serialize ChannelFrame failed; skipping");
+                        warn!(error = %e, "lanting WS: serialize ChannelFrame failed; skipping");
                         continue;
                     }
                 };
@@ -496,7 +496,7 @@ async fn pass_on(
             let parsed: ChannelFrame = match serde_json::from_str(&t) {
                 Ok(f) => f,
                 Err(e) => {
-                    warn!(error = %e, "havn WS: malformed frame; skipping");
+                    warn!(error = %e, "lanting WS: malformed frame; skipping");
                     return Passed::On;
                 }
             };
@@ -521,7 +521,7 @@ async fn pass_on(
 }
 
 /// `frame` as the gateway takes it: to one that does not take a sender's
-/// aliases (havn issue #262), an inbound goes with the first of them, the
+/// aliases (lanting issue #262), an inbound goes with the first of them, the
 /// id that gateway knows the sender by.
 fn for_gateway(frame: ChannelFrame, aliases: bool) -> ChannelFrame {
     match frame {
@@ -541,7 +541,7 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("havn-lark-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lanting-lark-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

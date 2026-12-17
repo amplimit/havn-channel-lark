@@ -3,7 +3,7 @@
 //! emphasis, links, code with its language, lists, quotes, tables), with
 //! the gateway's buttons under it and its questions of several answers as
 //! a form. A long reply is cut into several cards, its code blocks closed
-//! and opened again across them, as havn-channel-discord cuts its
+//! and opened again across them, as lanting-channel-discord cuts its
 //! messages.
 //!
 //! The card's Markdown also takes a few HTML tags, among them `<at>`, which
