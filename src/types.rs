@@ -1,11 +1,11 @@
-//! Wire types matching `havn-proto::channel` (spec §3.1) — forked
-//! locally so this pack stays independent of the havn workspace.
-//! `cargo build` here works without havn checked out anywhere.
+//! Wire types matching `lanting-proto::channel` (spec §3.1) — forked
+//! locally so this pack stays independent of the lanting workspace.
+//! `cargo build` here works without lanting checked out anywhere.
 //!
-//! Stay in sync with `crates/havn-proto/src/channel.rs` in the
-//! havn repo. If havn extends `ChannelFrame`, this file gains the
-//! variant; if havn changes a field name, this file matches. Pack
-//! version pins to the havn spec version it was built against
+//! Stay in sync with `crates/lanting-proto/src/channel.rs` in the
+//! lanting repo. If lanting extends `ChannelFrame`, this file gains the
+//! variant; if lanting changes a field name, this file matches. Pack
+//! version pins to the lanting spec version it was built against
 //! (currently v0.8 — channel API stabilises here).
 
 use chrono::{DateTime, Utc};
@@ -24,7 +24,7 @@ pub enum ChannelFrame {
     /// commands the gateway answers, and what it takes.
     Commands(ChannelCommands),
     /// Gateway -> adapter, asked for with `writing=true` on the upgrade
-    /// (havn issue #325): a reply as it is being written.
+    /// (lanting issue #325): a reply as it is being written.
     Writing(ChannelWriting),
 }
 
@@ -56,10 +56,10 @@ pub struct ChannelWriting {
 pub struct ChannelCommands {
     pub account_id: String,
     pub commands: Vec<ChannelCommand>,
-    /// The gateway takes group messages (havn issue #263).
+    /// The gateway takes group messages (lanting issue #263).
     #[serde(default)]
     pub groups: bool,
-    /// The gateway takes `sender_aliases` on an inbound (havn issue #262):
+    /// The gateway takes `sender_aliases` on an inbound (lanting issue #262):
     /// until one says so, a sender goes by the id an older gateway knows.
     #[serde(default)]
     pub sender_aliases: bool,
@@ -84,23 +84,23 @@ pub struct ChannelInbound {
     pub timestamp: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
-    /// Other ids the same sender went by (havn issue #262): Lark's
+    /// Other ids the same sender went by (lanting issue #262): Lark's
     /// per-app `open_id`, which the adapter gave before the `union_id` in
     /// `sender_id`. The gateway moves what it kept under them to
     /// `sender_id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sender_aliases: Vec<String>,
     /// Files the message carries, each first sent to the gateway's
-    /// `POST /api/v1/channel/files` (havn issue #106).
+    /// `POST /api/v1/channel/files` (lanting issue #106).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
-    /// The group the message was sent in (havn issue #263); none in a
+    /// The group the message was sent in (lanting issue #263); none in a
     /// private chat. Replies go to the group, or to its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<ChannelGroup>,
 }
 
-/// The group a message was sent in (havn issue #263).
+/// The group a message was sent in (lanting issue #263).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelGroup {
     /// `lark:` and the chat's id (`oc_`): what replies are sent to.
@@ -125,7 +125,7 @@ pub struct ChannelGroup {
     /// The larger group this one is part of: none on Lark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<ChannelPlace>,
-    /// The thread (Lark's topic, `omt_`) the message was sent in (havn
+    /// The thread (Lark's topic, `omt_`) the message was sent in (lanting
     /// issue #285): a conversation of its own, and replies go to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ChannelPlace>,
@@ -170,21 +170,21 @@ pub struct ChannelOutbound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<String>,
     pub content: ChannelMessageContent,
-    /// Rows of buttons under the message (havn issue #203): pressed, the
+    /// Rows of buttons under the message (lanting issue #203): pressed, the
     /// button's `data` goes back as what the person sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Vec<Button>>,
-    /// A question of several answers (havn issue #204): a choice goes back
+    /// A question of several answers (lanting issue #204): a choice goes back
     /// as `answer`, a space and the chosen options' numbers (from 1),
     /// comma-separated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<Poll>,
-    /// A part of a reply with more to come (havn issue #212): the agent
+    /// A part of a reply with more to come (lanting issue #212): the agent
     /// is still working.
     #[serde(default)]
     pub partial: bool,
     /// The reply being written this is a part of (with `partial`) or the
-    /// end of (havn issue #325): it takes the place of what was shown.
+    /// end of (lanting issue #325): it takes the place of what was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
 }

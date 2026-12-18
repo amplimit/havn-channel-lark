@@ -1,11 +1,11 @@
-//! `havn-channel-lark` — bridges the Lark / Feishu IM API ↔ havn's
+//! `lanting-channel-lark` — bridges the Lark / Feishu IM API ↔ lanting's
 //! `/api/v1/channel` WebSocket protocol (spec §3).
 //!
-//! Inbound (Lark → havn) comes over Lark's long connection
+//! Inbound (Lark → lanting) comes over Lark's long connection
 //! ([`longconn`]), a WebSocket the daemon opens, or over a webhook HTTP
 //! server ([`events`]); either way each event is taken once ([`events`]),
-//! however often Lark sends it. Outbound (havn → Lark) drains the gateway
-//! WS ([`havn_ws`]) and hands each reply to the worker of its chat, which
+//! however often Lark sends it. Outbound (lanting → Lark) drains the gateway
+//! WS ([`lanting_ws`]) and hands each reply to the worker of its chat, which
 //! delivers that chat's replies in order through the IM send / reply API
 //! ([`lark`]); the last reply delivered is kept, so a reconnect or a
 //! restart resumes from it. A background task keeps the
@@ -29,7 +29,7 @@ mod config;
 mod events;
 mod gateway;
 mod group;
-mod havn_ws;
+mod lanting_ws;
 mod lark;
 mod live;
 mod longconn;
@@ -50,28 +50,28 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{Config, Events};
 use crate::events::Incoming;
 use crate::gateway::Gateway;
-use crate::havn_ws::{WsClient, WsConfig};
+use crate::lanting_ws::{WsClient, WsConfig};
 use crate::lark::{LarkClient, Sent};
 use crate::types::{ChannelFrame, ChannelMessageContent, ChannelOutbound};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "havn-channel-lark",
-    about = "havn channel adapter for Lark/Feishu (spec §3)",
+    name = "lanting-channel-lark",
+    about = "lanting channel adapter for Lark/Feishu (spec §3)",
     version
 )]
 struct Cli {
     /// Path to the daemon's TOML config file (see README).
     #[arg(
         long,
-        env = "HAVN_LARK_CONFIG",
-        default_value = "/etc/havn-channel-lark/config.toml"
+        env = "LANTING_LARK_CONFIG",
+        default_value = "/etc/lanting-channel-lark/config.toml"
     )]
     config: PathBuf,
     /// Where the daemon keeps the last reply it delivered, to resume from
     /// after a restart. Defaults to `<account_id>.state.json` in systemd's
     /// `StateDirectory`, else next to the config file.
-    #[arg(long, env = "HAVN_LARK_STATE")]
+    #[arg(long, env = "LANTING_LARK_STATE")]
     state: Option<PathBuf>,
 }
 
@@ -83,13 +83,13 @@ async fn main() -> Result<()> {
         .with_context(|| format!("loading config from {}", cli.config.display()))?;
     info!(
         config = %cli.config.display(),
-        gateway = %cfg.havn_gateway,
+        gateway = %cfg.lanting_gateway,
         lark = %cfg.lark_base_url,
         channel = %cfg.channel_id,
         account = %cfg.account_id,
         events = ?cfg.events,
         why = cfg.events_why,
-        "havn-channel-lark starting"
+        "lanting-channel-lark starting"
     );
 
     let (lark, expire) = LarkClient::new(
@@ -103,12 +103,12 @@ async fn main() -> Result<()> {
 
     say_unused(&cfg);
     let gateway = Gateway::new(
-        &cfg.havn_gateway,
+        &cfg.lanting_gateway,
         &cfg.adapter_token,
         &cfg.channel_id,
         &cfg.account_id,
     )
-    .context("havn gateway client init")?;
+    .context("lanting gateway client init")?;
     let out = Out {
         lark: lark.clone(),
         gateway: gateway.clone(),
@@ -120,9 +120,9 @@ async fn main() -> Result<()> {
     group::keep_beside(state.as_deref());
     tokio::spawn(group::learn_bot(lark.clone()));
     tokio::spawn(group::keep_scopes(lark.clone()));
-    let delivered = Arc::new(havn_ws::Delivered::load(state, &cfg.account_id));
+    let delivered = Arc::new(lanting_ws::Delivered::load(state, &cfg.account_id));
     let ws = WsClient::spawn(WsConfig {
-        gateway_url: cfg.havn_gateway.clone(),
+        gateway_url: cfg.lanting_gateway.clone(),
         adapter_token: cfg.adapter_token.clone(),
         channel_id: cfg.channel_id.clone(),
         account_id: cfg.account_id.clone(),
@@ -172,13 +172,13 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Outbound: havn → Lark.
-    let outbound_task = tokio::spawn(havn_outbound_loop(out, inbound_rx, delivered));
+    // Outbound: lanting → Lark.
+    let outbound_task = tokio::spawn(lanting_outbound_loop(out, inbound_rx, delivered));
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => info!("received Ctrl-C, shutting down"),
         r = inbound_task => warn!(result = ?r, "Lark events stopped coming unexpectedly"),
-        r = outbound_task => warn!(result = ?r, "havn outbound loop exited unexpectedly"),
+        r = outbound_task => warn!(result = ?r, "lanting outbound loop exited unexpectedly"),
     }
     drop(outbound_tx);
     // A thread first seen in the last moment before stopping is kept too.
@@ -187,7 +187,7 @@ async fn main() -> Result<()> {
 }
 
 /// Say the settings a config may still have that are no longer used: voice
-/// messages go to the gateway, which transcribes them (havn issue #164).
+/// messages go to the gateway, which transcribes them (lanting issue #164).
 fn say_unused(cfg: &Config) {
     if cfg.openai_api_key.is_some() || cfg.whisper_base_url.is_some() || cfg.whisper_model.is_some()
     {
@@ -209,13 +209,13 @@ fn state_path(cli: &Cli, account_id: &str) -> Option<PathBuf> {
             .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
             .filter(|dir| !dir.as_os_str().is_empty())
             .or_else(|| cli.config.parent().map(std::path::Path::to_path_buf))?;
-        Some(havn_ws::Delivered::file_in(&dir, account_id))
+        Some(lanting_ws::Delivered::file_in(&dir, account_id))
     })
 }
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,havn_channel_lark=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,lanting_channel_lark=debug"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
@@ -231,16 +231,16 @@ struct Out {
     cards: Arc<Mutex<card::Cards>>,
 }
 
-/// havn → Lark. Drain WS-received frames: each `Outbound` goes to the
+/// lanting → Lark. Drain WS-received frames: each `Outbound` goes to the
 /// worker of its chat ([`Chats`]), which delivers them in order. The
 /// gateway's commands are said in the log, for the bot's menu, which Lark
 /// lets be set up on the Developer Console only; they and whether the
 /// gateway takes group messages are noted for those. Other frame kinds are
 /// logged and ignored.
-async fn havn_outbound_loop(
+async fn lanting_outbound_loop(
     out: Out,
     mut inbound_rx: tokio::sync::mpsc::Receiver<ChannelFrame>,
-    delivered: Arc<havn_ws::Delivered>,
+    delivered: Arc<lanting_ws::Delivered>,
 ) -> Result<()> {
     let chats = Chats::new(out, delivered);
     // The commands last said, so a reconnect does not say them again.
@@ -271,7 +271,7 @@ async fn havn_outbound_loop(
             ChannelFrame::Ping => warn!("Ping from gateway not yet handled; ignoring"),
         }
     }
-    info!("havn outbound channel closed; outbound loop exiting");
+    info!("lanting outbound channel closed; outbound loop exiting");
     Ok(())
 }
 
@@ -310,7 +310,7 @@ struct Pending {
     full: bool,
 }
 
-/// A chat's frames on their way to its worker (havn issue #325). The router
+/// A chat's frames on their way to its worker (lanting issue #325). The router
 /// only adds to it, and never waits: replies wait in it up to
 /// [`CHAT_OUTBOUNDS`] and [`CHAT_OUTBOUND_BYTES`], and frames of replies
 /// being written take the place of their earlier ones.
@@ -427,7 +427,7 @@ fn inboxes(all: &Inboxes) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Inbox
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Deliver what comes for chat `to`, in the order it comes (havn issue
+/// Deliver what comes for chat `to`, in the order it comes (lanting issue
 /// #325): replies, the replies being written and their ends, files and
 /// notices. A wait Lark asks for holds up this chat only, and a failure in
 /// one, a panic included, only that one. Each reply is marked delivered once
@@ -438,7 +438,7 @@ async fn chat_worker(
     to: String,
     inbox: Arc<Inbox>,
     all: Inboxes,
-    delivered: Arc<havn_ws::Delivered>,
+    delivered: Arc<lanting_ws::Delivered>,
 ) {
     use futures_util::FutureExt as _;
     let mut replies = live::Replies::default();
@@ -519,7 +519,7 @@ async fn chat_worker(
     }
 }
 
-/// A gateway gave a reply an id (havn issue #325): the ends of its turns
+/// A gateway gave a reply an id (lanting issue #325): the ends of its turns
 /// can be told from what answers nothing.
 static REPLY_IDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -551,12 +551,12 @@ fn answered(working: &events::Working, o: &ChannelOutbound) {
 /// Where replies go: each chat's inbox, and its worker.
 struct Chats {
     out: Out,
-    delivered: Arc<havn_ws::Delivered>,
+    delivered: Arc<lanting_ws::Delivered>,
     inboxes: Inboxes,
 }
 
 impl Chats {
-    fn new(out: Out, delivered: Arc<havn_ws::Delivered>) -> Self {
+    fn new(out: Out, delivered: Arc<lanting_ws::Delivered>) -> Self {
         Self {
             out,
             delivered,
@@ -789,7 +789,7 @@ async fn deliver_outbound(out: &Out, o: &ChannelOutbound) -> Result<()> {
         }
     }
     // The end of a reply whose parts were all sent already says nothing
-    // more (havn issue #212): it only ends the turn.
+    // more (lanting issue #212): it only ends the turn.
     if text.trim().is_empty() && o.buttons.is_empty() {
         return Ok(());
     }
@@ -1167,11 +1167,11 @@ mod tests {
 
     #[tokio::test]
     async fn replies_are_marked_delivered_in_their_chat_s_order() {
-        let d = std::env::temp_dir().join(format!("havn-lark-workers-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("lanting-lark-workers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let path = havn_ws::Delivered::file_in(&d, "bot");
-        let delivered = Arc::new(havn_ws::Delivered::load(Some(path.clone()), "bot"));
+        let path = lanting_ws::Delivered::file_in(&d, "bot");
+        let delivered = Arc::new(lanting_ws::Delivered::load(Some(path.clone()), "bot"));
         let chats = Chats::new(out(), Arc::clone(&delivered));
         for (seq, to) in [(1, "lark:on_1"), (2, "lark:on_2"), (3, "lark:on_1")] {
             delivered.got(seq);
@@ -1179,17 +1179,17 @@ mod tests {
         }
         assert_eq!(inboxes(&chats.inboxes).len(), 2, "a worker per chat");
         for _ in 0..200 {
-            if havn_ws::Delivered::load(Some(path.clone()), "bot").since() == Some(3) {
+            if lanting_ws::Delivered::load(Some(path.clone()), "bot").since() == Some(3) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(
-            havn_ws::Delivered::load(Some(path.clone()), "bot").since(),
+            lanting_ws::Delivered::load(Some(path.clone()), "bot").since(),
             Some(3)
         );
         // A reply replayed after a restart that was delivered is not again.
-        let again = havn_ws::Delivered::load(Some(path), "bot");
+        let again = lanting_ws::Delivered::load(Some(path), "bot");
         assert!(!again.delivered_already(4));
         let _ = std::fs::remove_dir_all(&d);
     }

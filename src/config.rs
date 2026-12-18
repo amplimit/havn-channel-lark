@@ -1,7 +1,7 @@
 //! Operator-supplied configuration — loaded from a TOML file at
-//! startup. Mirrors the values the operator put in havn's
+//! startup. Mirrors the values the operator put in lanting's
 //! `[[channels.lark.accounts]]` block: same `account_id` on both
-//! sides, same `adapter_token` (havn stores it age-encrypted, this
+//! sides, same `adapter_token` (lanting stores it age-encrypted, this
 //! daemon stores it in plain TOML — keep the file readable only by
 //! the daemon's user).
 
@@ -24,7 +24,7 @@ pub enum Events {
 #[derive(Clone, Deserialize)]
 pub struct Config {
     /// Lark/Feishu app id (`cli_...`), from the Developer Console
-    /// Credentials page. Held only in this daemon — havn never sees it.
+    /// Credentials page. Held only in this daemon — lanting never sees it.
     pub app_id: String,
 
     /// Lark/Feishu app secret, paired with `app_id` to mint a
@@ -53,23 +53,23 @@ pub struct Config {
     #[serde(skip)]
     pub events_why: &'static str,
 
-    /// havn gateway WebSocket URL. e.g. `ws://127.0.0.1:8100` or
-    /// `wss://havn.example.com`. The daemon appends
+    /// lanting gateway WebSocket URL. e.g. `ws://127.0.0.1:8100` or
+    /// `wss://lanting.example.com`. The daemon appends
     /// `/api/v1/channel?channel=<channel_id>&account=<account_id>`.
-    pub havn_gateway: String,
+    pub lanting_gateway: String,
 
     /// Operator-generated random string. MUST match the value the
-    /// operator stored in havn's credentials table under
+    /// operator stored in lanting's credentials table under
     /// `(provider = "channel:<channel_id>", name = "<account_id>")`.
-    /// havn compares constant-time at WS upgrade.
+    /// lanting compares constant-time at WS upgrade.
     pub adapter_token: String,
 
-    /// Channel id matching havn's `[[channels.<channel_id>.accounts]]`
+    /// Channel id matching lanting's `[[channels.<channel_id>.accounts]]`
     /// table key. Defaults to `"lark"`.
     #[serde(default = "default_channel_id")]
     pub channel_id: String,
 
-    /// Operator-supplied stable account handle, matching havn's
+    /// Operator-supplied stable account handle, matching lanting's
     /// `[[channels.<channel_id>.accounts]] id` value. e.g.
     /// `"acme-lark-bot"`.
     pub account_id: String,
@@ -98,7 +98,7 @@ pub struct Config {
     pub encrypt_key: Option<String>,
 
     /// No longer used: voice messages go to the gateway, which transcribes
-    /// them (havn issue #164). Taken, so a config that has them still loads;
+    /// them (lanting issue #164). Taken, so a config that has them still loads;
     /// the daemon says so in its log.
     #[serde(default)]
     pub openai_api_key: Option<String>,
@@ -115,7 +115,7 @@ impl std::fmt::Debug for Config {
             .field("app_id", &self.app_id)
             .field("lark_base_url", &self.lark_base_url)
             .field("events", &self.events)
-            .field("havn_gateway", &self.havn_gateway)
+            .field("lanting_gateway", &self.lanting_gateway)
             .field("channel_id", &self.channel_id)
             .field("account_id", &self.account_id)
             .field("webhook_listen", &self.webhook_listen)
@@ -160,7 +160,7 @@ impl Config {
         for (label, value) in [
             ("app_id", &self.app_id),
             ("app_secret", &self.app_secret),
-            ("havn_gateway", &self.havn_gateway),
+            ("lanting_gateway", &self.lanting_gateway),
             ("adapter_token", &self.adapter_token),
             ("channel_id", &self.channel_id),
             ("account_id", &self.account_id),
@@ -178,7 +178,7 @@ impl Config {
         }
         url::Url::parse(&self.lark_base_url)
             .with_context(|| format!("lark_base_url {:?} is not a URL", self.lark_base_url))?;
-        // Defence in depth: havn's channel_id_codec rejects the `|`
+        // Defence in depth: lanting's channel_id_codec rejects the `|`
         // separator in any field that round-trips through channel_id.
         for (label, value) in [
             ("channel_id", &self.channel_id),
@@ -202,7 +202,7 @@ mod tests {
     fn write_temp(contents: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "havn-channel-lark-test-{}.toml",
+            "lanting-channel-lark-test-{}.toml",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -219,7 +219,7 @@ mod tests {
             r#"
             app_id = "cli_abc"
             app_secret = "sec"
-            havn_gateway = "ws://127.0.0.1:8100"
+            lanting_gateway = "ws://127.0.0.1:8100"
             adapter_token = "tok"
             account_id = "acme-lark-bot"
             verification_token = "vtok"
@@ -240,7 +240,7 @@ mod tests {
         let base = r#"
             app_id = "cli_abc"
             app_secret = "sec"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "tok"
             account_id = "bot"
             "#;
@@ -269,7 +269,7 @@ mod tests {
         let base = r#"
             app_id = "cli_abc"
             app_secret = "sec"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "tok"
             account_id = "bot"
             "#;
@@ -291,7 +291,7 @@ mod tests {
             r#"
             app_id = "cli_abc"
             app_secret = "app-secret-value"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "adapter-token-value"
             account_id = "bot"
             encrypt_key = "encrypt-key-value"
@@ -310,7 +310,7 @@ mod tests {
             app_id = "cli_abc"
             app_secret = "sec"
             lark_base_url = "https://open.feishu.cn"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "tok"
             account_id = "bot"
             verification_token = "vtok"
@@ -326,7 +326,7 @@ mod tests {
             r#"
             app_id = "cli_abc"
             app_secret = "sec"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "x"
             account_id = "alice|bot"
             verification_token = "vtok"
@@ -341,7 +341,7 @@ mod tests {
             r#"
             app_id = ""
             app_secret = "sec"
-            havn_gateway = "ws://h"
+            lanting_gateway = "ws://h"
             adapter_token = "x"
             account_id = "alice"
             verification_token = "vtok"

@@ -1,4 +1,4 @@
-//! The havn gateway's HTTP side for this adapter (havn issue #106): a file
+//! The lanting gateway's HTTP side for this adapter (lanting issue #106): a file
 //! a Lark user sends goes to the gateway before the message that
 //! carries it, and a file an agent sends is fetched from it. Both carry
 //! the adapter token, which goes nowhere but the gateway's file paths.
@@ -26,18 +26,18 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// For the gateway whose WebSocket is at `ws_url`, as `havn_gateway`
+    /// For the gateway whose WebSocket is at `ws_url`, as `lanting_gateway`
     /// names it.
     pub fn new(ws_url: &str, token: &str, channel: &str, account: &str) -> Result<Self> {
         let mut base = url::Url::parse(ws_url)
-            .with_context(|| format!("parse havn_gateway URL {ws_url:?}"))?;
+            .with_context(|| format!("parse lanting_gateway URL {ws_url:?}"))?;
         let scheme = match base.scheme() {
             "ws" | "http" => "http",
             "wss" | "https" => "https",
-            other => bail!("havn_gateway has the scheme {other:?}; use ws:// or wss://"),
+            other => bail!("lanting_gateway has the scheme {other:?}; use ws:// or wss://"),
         };
         base.set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("havn_gateway cannot use {scheme}"))?;
+            .map_err(|()| anyhow::anyhow!("lanting_gateway cannot use {scheme}"))?;
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
@@ -67,9 +67,9 @@ impl Gateway {
     }
 
     /// Give the gateway file `name` that `sender` sent, with the ids the
-    /// sender went by before (havn issue #262), which its message names
+    /// sender went by before (lanting issue #262), which its message names
     /// too; the attachment their message then names. One sent in a group is
-    /// given for the group and its thread (havn issues #263, #288), which the
+    /// given for the group and its thread (lanting issues #263, #288), which the
     /// gateway lets in instead of the sender.
     pub async fn upload(
         &self,
@@ -111,10 +111,10 @@ impl Gateway {
                 .body(bytes.clone())
                 .send()
                 .await
-                .context("sending the file to havn")?;
+                .context("sending the file to lanting")?;
             let status = resp.status();
             if status.is_success() {
-                return resp.json().await.context("havn's answer to the file");
+                return resp.json().await.context("lanting's answer to the file");
             }
             let body = resp.text().await.unwrap_or_default();
             if status != reqwest::StatusCode::CONFLICT
@@ -126,7 +126,7 @@ impl Gateway {
             tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
         };
         bail!(
-            "havn refused the file ({status}): {}",
+            "lanting refused the file ({status}): {}",
             body.chars().take(200).collect::<String>()
         );
     }
@@ -134,20 +134,25 @@ impl Gateway {
     /// The bytes of a file an agent sent, at `path` as its outbound `File`
     /// names it. Only the gateway's own file paths are fetched.
     pub async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
-        let file = files_path(path).with_context(|| format!("not a havn file path: {path:?}"))?;
+        let file =
+            files_path(path).with_context(|| format!("not a lanting file path: {path:?}"))?;
         let mut resp = self
             .http
             .get(self.files_url(&format!("/{file}"))?)
             .header(ADAPTER_TOKEN_HEADER, &self.token)
             .send()
             .await
-            .context("fetching the file from havn")?;
+            .context("fetching the file from lanting")?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("havn did not give the file ({status})");
+            bail!("lanting did not give the file ({status})");
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading the file from havn")? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("reading the file from lanting")?
+        {
             bytes.extend_from_slice(&chunk);
             if bytes.len() > MAX_FILE_BYTES {
                 bail!(
@@ -195,12 +200,17 @@ mod tests {
 
     #[test]
     fn the_http_base_follows_the_websocket_url() {
-        let g = Gateway::new("wss://havn.example.com/some/path?q=1", "t", "lark", "bot")
-            .expect("gateway");
+        let g = Gateway::new(
+            "wss://lanting.example.com/some/path?q=1",
+            "t",
+            "lark",
+            "bot",
+        )
+        .expect("gateway");
         let url = g.files_url("/a/b").expect("url");
         assert_eq!(
             url.as_str(),
-            "https://havn.example.com/api/v1/channel/files/a/b?channel=lark&account=bot"
+            "https://lanting.example.com/api/v1/channel/files/a/b?channel=lark&account=bot"
         );
         assert!(Gateway::new("ftp://h", "t", "c", "a").is_err());
     }

@@ -1,21 +1,21 @@
 [package]
-name = "havn-channel-lark"
-version = "0.2.17"
+name = "lanting-channel-lark"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-description = "havn channel adapter for Lark / Feishu — bridges the Lark IM API ↔ havn gateway WebSocket protocol (spec §3)."
-repository = "https://github.com/amplimit/havn-channel-lark"
-homepage = "https://github.com/amplimit/havn-channel-lark"
+description = "Lanting channel adapter for Lark / Feishu — bridges the Lark IM API ↔ Lanting gateway WebSocket protocol (spec §3)."
+repository = "https://github.com/amplimit/lanting-channel-lark"
+homepage = "https://github.com/amplimit/lanting-channel-lark"
 authors = ["Amplimit <oss@amplimit.com>"]
 
 [[bin]]
-name = "havn-channel-lark"
+name = "lanting-channel-lark"
 path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "time"] }
-# WS client to the havn gateway (reused verbatim from havn-channel-telegram).
+# WS client to the Lanting gateway (reused verbatim from lanting-channel-telegram).
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 bytes = "1"
